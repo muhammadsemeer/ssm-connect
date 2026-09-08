@@ -120,3 +120,17 @@ else
 fi
 
 say "[🚀] Release $TAG created."
+
+# === Announce on Telegram ===
+# Best-effort: the GitHub release is already out, so a failed announcement
+# must not fail the release.
+readonly NOTIFY_SCRIPT="$GIT_REPO_PATH/notify-telegram.sh"
+if [[ -x "$NOTIFY_SCRIPT" ]]; then
+  read -rp "Announce v$VERSION on Telegram? (y/n): " announce_choice
+  if [[ "$announce_choice" == "y" ]]; then
+    "$NOTIFY_SCRIPT" "$VERSION" --yes \
+      || warn "Telegram announcement failed. Retry: ./notify-telegram.sh $VERSION"
+  else
+    say "[ℹ️] Skipped. Announce later with: ./notify-telegram.sh $VERSION"
+  fi
+fi
