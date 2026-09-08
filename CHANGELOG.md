@@ -118,3 +118,7 @@
 - `ssm-connect --install-zsh-completion` installs/refreshes the zsh completion; `install.sh` now installs both bash and zsh completions, and `--update` refreshes whichever matches your `$SHELL`
 - `--uninstall` now also removes the installed zsh completion
 
+## [2.6.0] - 2026-09-08
+### Added
+- `ssm-connect --configure-sso` runs the AWS SSO setup wizard on demand for the `ssm-session-manager` profile. Previously setup only happened implicitly, on the first connect with no profile present — so a profile pinned to the wrong role, region or start URL had to be fixed by hand in `~/.aws/config`. The command works for both first-time setup and reconfiguring an existing profile, drops a leftover legacy key-based profile first, signs you in if the wizard didn't leave a usable session, and prints the resulting account and role so a wrong-role setup surfaces right away instead of as an access error on the next connect
+- Bash and zsh completion for `--configure-sso`
