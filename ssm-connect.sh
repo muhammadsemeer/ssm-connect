@@ -433,26 +433,58 @@ validate_remote_path() {
 # ============================================================================
 # AWS SSO / SSM
 # ============================================================================
-ensure_sso_login() {
-  if aws configure list-profiles 2>/dev/null | grep -q "^$AWS_PROFILE$"; then
-    if [[ -z "$(aws configure get sso_start_url --profile "$AWS_PROFILE" 2>/dev/null)" ]] \
-       && [[ -z "$(aws configure get sso_session --profile "$AWS_PROFILE" 2>/dev/null)" ]]; then
-      say "[🧹] Detected legacy (non-SSO) profile '$AWS_PROFILE'. Removing..."
+# Does the AWS CLI know about our profile at all?
+_profile_exists() {
+  aws configure list-profiles 2>/dev/null | grep -q "^$AWS_PROFILE$"
+}
 
-      if [[ -f "$AWS_CRED_FILE" ]] && grep -q "^\[$AWS_PROFILE\]" "$AWS_CRED_FILE"; then
-        sed -i.bak "/^\[$AWS_PROFILE\]/,/^\[/{/^\[$AWS_PROFILE\]/d;/^\[/!d;}" "$AWS_CRED_FILE"
-      fi
-      if [[ -f "$AWS_CONFIG_FILE" ]] && grep -q "^\[profile $AWS_PROFILE\]" "$AWS_CONFIG_FILE"; then
-        sed -i.bak "/^\[profile $AWS_PROFILE\]/,/^\[/{/^\[profile $AWS_PROFILE\]/d;/^\[/!d;}" "$AWS_CONFIG_FILE"
-      fi
-      rm -f "$AWS_CRED_FILE.bak" "$AWS_CONFIG_FILE.bak" 2>/dev/null || true
-    fi
+# Is an existing profile SSO-based? A 1.x (key-based) profile has neither
+# sso_start_url (inline SSO config) nor sso_session (sso-session block).
+_profile_has_sso() {
+  [[ -n "$(aws configure get sso_start_url --profile "$AWS_PROFILE" 2>/dev/null)" ]] \
+    || [[ -n "$(aws configure get sso_session --profile "$AWS_PROFILE" 2>/dev/null)" ]]
+}
+
+# Delete our profile's section from ~/.aws/credentials and ~/.aws/config,
+# leaving the section that follows it intact.
+_remove_profile_sections() {
+  if [[ -f "$AWS_CRED_FILE" ]] && grep -q "^\[$AWS_PROFILE\]" "$AWS_CRED_FILE"; then
+    sed -i.bak "/^\[$AWS_PROFILE\]/,/^\[/{/^\[$AWS_PROFILE\]/d;/^\[/!d;}" "$AWS_CRED_FILE"
   fi
+  if [[ -f "$AWS_CONFIG_FILE" ]] && grep -q "^\[profile $AWS_PROFILE\]" "$AWS_CONFIG_FILE"; then
+    sed -i.bak "/^\[profile $AWS_PROFILE\]/,/^\[/{/^\[profile $AWS_PROFILE\]/d;/^\[/!d;}" "$AWS_CONFIG_FILE"
+  fi
+  rm -f "$AWS_CRED_FILE.bak" "$AWS_CONFIG_FILE.bak" 2>/dev/null || true
+}
 
-  if ! aws configure list-profiles 2>/dev/null | grep -q "^$AWS_PROFILE$"; then
+# 1.x stored static keys under this profile name. Static credentials win over
+# SSO config, so they have to go before we (re)run the SSO wizard.
+remove_legacy_profile() {
+  _profile_exists || return 0
+  _profile_has_sso && return 0
+  say "[🧹] Detected legacy (non-SSO) profile '$AWS_PROFILE'. Removing..."
+  _remove_profile_sections
+}
+
+# Launch the interactive AWS SSO wizard for our profile.
+run_sso_setup() {
+  say "[⚠️ ] When prompted for a role, choose: ssm-access-<your-name>"
+  aws configure sso --profile "$AWS_PROFILE"
+}
+
+# Echo "<account>\t<arn>" for the profile's current session; fail if it has no
+# usable credentials.
+_caller_identity() {
+  aws sts get-caller-identity "${AWS_ARGS[@]}" \
+    --query '[Account,Arn]' --output text 2>/dev/null
+}
+
+ensure_sso_login() {
+  remove_legacy_profile
+
+  if ! _profile_exists; then
     say "[INFO] AWS profile '$AWS_PROFILE' not found. Starting SSO setup..."
-    say "[⚠️ ] When prompted for a role, choose: ssm-access-<your-name>"
-    aws configure sso --profile "$AWS_PROFILE"
+    run_sso_setup
   fi
 
   if ! aws sts get-caller-identity "${AWS_ARGS[@]}" >/dev/null 2>&1; then
@@ -514,6 +546,8 @@ Usage:
                                      Copy files via SSM/S3. Use alias:path for remote.
                                      Upload:   ssm-connect --scp local.txt alias:/remote/path
                                      Download: ssm-connect --scp alias:/remote/file.txt local/
+  ssm-connect --configure-sso        Set up, or re-run, AWS SSO for profile
+                                     '$AWS_PROFILE' (fix a wrong role/region)
   ssm-connect --check-update         Check for updates
   ssm-connect --update               Update to the latest version
   ssm-connect --install-bash-completion
@@ -701,6 +735,44 @@ cmd_uninstall() {
   rm -f "$AWS_CRED_FILE.bak" "$AWS_CONFIG_FILE.bak" 2>/dev/null || true
 
   say "[🧹] Uninstall complete."
+}
+
+# (Re)run the AWS SSO wizard for our profile. Connecting already sets the
+# profile up on first use; this exposes the same flow on demand, so a profile
+# pinned to the wrong role, region or start URL can be fixed without
+# hand-editing ~/.aws/config.
+cmd_configure_sso() {
+  (( $# == 0 )) || die "Usage: ssm-connect --configure-sso"
+  require_tools aws
+
+  remove_legacy_profile
+
+  if _profile_exists; then
+    say "[🔁] Reconfiguring AWS profile '$AWS_PROFILE'."
+    say "[ℹ️] Press ENTER at a prompt to keep its current value."
+  else
+    say "[🆕] Setting up AWS profile '$AWS_PROFILE'."
+  fi
+  say "[ℹ️] Use region '$AWS_REGION' and output format 'json'."
+
+  run_sso_setup || die "SSO setup did not complete."
+  _profile_exists || die "Profile '$AWS_PROFILE' is still not configured."
+
+  # Sign in if the wizard didn't leave a usable session behind, then report who
+  # we actually are — that makes a wrong-role setup obvious here rather than as
+  # an access error on the next connect.
+  local ident
+  if ! ident=$(_caller_identity); then
+    say "[🔐] Signing in..."
+    aws sso login --profile "$AWS_PROFILE"
+    ident=$(_caller_identity) || die "Signed in, but profile '$AWS_PROFILE' can't call AWS. Re-run --configure-sso and pick the ssm-access-<your-name> role."
+  fi
+
+  say "[✅] SSO configured for profile '$AWS_PROFILE'."
+  say "     Account:  $(awk '{print $1}' <<<"$ident")"
+  say "     Identity: $(awk '{print $2}' <<<"$ident")"
+  say "     Region:   $AWS_REGION"
+  say "[ℹ️] Run 'ssm-connect' to pick an instance, or 'ssm-connect <alias>' to connect directly."
 }
 
 cmd_scp() {
@@ -920,6 +992,7 @@ main() {
     --list-aliases|-l)         cmd_list_aliases ;;
     --version)                 cmd_version ;;
     --whats-new)               cmd_whats_new ;;
+    --configure-sso)           shift; cmd_configure_sso "$@" ;;
     --check-update)            cmd_check_update ;;
     --install-bash-completion) cmd_install_completion ;;
     --install-zsh-completion)  install_zsh_completion ;;

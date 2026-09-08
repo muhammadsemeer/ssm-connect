@@ -48,6 +48,24 @@ You'll be redirected to your browser to authenticate. After authentication:
 - **Output format**: `json`
 - **Profile name**: leave as default (will be `ssm-session-manager`)
 
+You can also run the setup explicitly at any time, instead of waiting for the first connect to trigger it:
+
+```bash
+ssm-connect --configure-sso
+```
+
+Use it to **re-run** the wizard when the profile already exists — e.g. it's pinned to the wrong role, region or start URL — rather than hand-editing `~/.aws/config`. Press ENTER at any prompt to keep the current value. When it finishes, it signs you in if needed and prints the account and role you actually ended up with, so a wrong-role setup surfaces immediately:
+
+```bash
+ssm-connect --configure-sso
+[🔁] Reconfiguring AWS profile 'ssm-session-manager'.
+...
+[✅] SSO configured for profile 'ssm-session-manager'.
+     Account:  111122223333
+     Identity: arn:aws:sts::111122223333:assumed-role/ssm-access-semeer/semeer
+     Region:   ap-south-1
+```
+
 ### Subsequent runs
 
 Every command checks your SSO session. If it's expired, `ssm-connect` automatically runs `aws sso login` for you — no manual re-auth needed.
@@ -243,8 +261,8 @@ On first run after upgrade, the legacy key-based profile is detected and removed
 **`ForbiddenException: No access` when calling `GetRoleCredentials`**
 The role pinned in your profile doesn't have access to the SSO account. Fix:
 ```bash
-aws configure sso --profile ssm-session-manager    # reconfigure and pick the correct role
-# or patch in place:
+ssm-connect --configure-sso    # re-run the wizard and pick the correct role
+# or patch just the role in place:
 aws configure set sso_role_name "<correct-role>" --profile ssm-session-manager
 ```
 

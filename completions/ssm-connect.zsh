@@ -23,6 +23,7 @@ options=(
   '--set-group:Set or change an alias group'
   '--unset-group:Clear an alias group'
   '--scp:Copy files via SSM/S3'
+  '--configure-sso:Set up or re-run AWS SSO for the ssm profile'
   '--check-update:Check for updates'
   '--update:Update to the latest version'
   '--install-bash-completion:Install bash completion'
