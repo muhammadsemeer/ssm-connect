@@ -122,3 +122,11 @@
 ### Added
 - `ssm-connect --configure-sso` runs the AWS SSO setup wizard on demand for the `ssm-session-manager` profile. Previously setup only happened implicitly, on the first connect with no profile present — so a profile pinned to the wrong role, region or start URL had to be fixed by hand in `~/.aws/config`. The command works for both first-time setup and reconfiguring an existing profile, drops a leftover legacy key-based profile first, signs you in if the wizard didn't leave a usable session, and prints the resulting account and role so a wrong-role setup surfaces right away instead of as an access error on the next connect
 - Bash and zsh completion for `--configure-sso`
+
+## [2.6.1] - 2026-09-09
+### Fixed
+- `--scp` now reports why a transfer actually failed. Polling used `list-command-invocations`, which returns only a status, so the failure was always reported as a bare `SSM command failed with status: Failed` followed by the same three setup hints regardless of cause. It now uses `get-command-invocation` and prints the remote command's exit code and its captured stderr/stdout — the real error — and falls back to the exact `aws` command to inspect the invocation when the instance captured no output
+- The setup hints are matched against the reported stderr (missing AWS CLI, `AccessDenied`, `NoSuchBucket`, missing path or profile, permission denied), so only the relevant one is shown
+- Local failures on the `--scp` path no longer abort with no explanation: staging the file in S3, a rejected `send-command` (including an empty command id), and the post-transfer download from S3 each say which step failed and what to check
+- A failed S3 cleanup after a successful download now warns and names the leftover object instead of failing the whole transfer
+- `--scp` no longer waits forever when the SSM agent never picks up a command. Only the Pending phase is bounded (120s, override with `SSM_PENDING_TIMEOUT`); once the command is running the wait stays unbounded, so large transfers aren't cut short

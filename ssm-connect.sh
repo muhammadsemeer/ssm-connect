@@ -24,6 +24,10 @@ readonly CHANGELOG_PATH="$CONFIG_DIR/CHANGELOG.md"
 readonly USAGE_FILE="$HOME/.cache/ssm-connect/usage"
 readonly SCRIPT_PATH="/usr/local/bin/ssm-connect"
 readonly S3_BUCKET="ssm-scp"
+# How long to wait (seconds) for the SSM agent to pick up a command before
+# giving up. Only the Pending phase is bounded — once the command is running,
+# we wait as long as it takes, since a large transfer legitimately can.
+readonly SSM_PENDING_TIMEOUT="${SSM_PENDING_TIMEOUT:-120}"
 
 readonly AWS_CRED_FILE="$HOME/.aws/credentials"
 readonly AWS_CONFIG_FILE="$HOME/.aws/config"
@@ -493,26 +497,101 @@ ensure_sso_login() {
   fi
 }
 
-# Block until an SSM command finishes; abort with guidance if it fails.
+# Read one field of a single-instance invocation. get-command-invocation (not
+# list-command-invocations) is what carries the command's exit code and its
+# captured stdout/stderr. Prints nothing if the invocation isn't queryable yet.
+_ssm_invocation_field() {
+  local command_id="$1" instance_id="$2" field="$3" value
+  value=$(aws ssm get-command-invocation "${AWS_ARGS[@]}" \
+    --command-id "$command_id" --instance-id "$instance_id" \
+    --query "$field" --output text 2>/dev/null) || return 0
+  # `--output text` renders a null field as the literal "None".
+  [[ "$value" == "None" ]] && return 0
+  printf '%s' "$value"
+}
+
+# True when a captured stream holds something worth printing.
+_has_content() { [[ -n "${1//[[:space:]]/}" ]]; }
+
+# Print the command's own diagnosis of a failure: SSM's status detail, the
+# shell exit code, and both captured streams. The remote command is what
+# actually failed, so its stderr is the error — the canned setup hints are
+# matched against it rather than printed unconditionally.
+report_ssm_failure() {
+  local command_id="$1" instance_id="$2" status="$3"
+  local code detail err out
+
+  code=$(_ssm_invocation_field   "$command_id" "$instance_id" 'ResponseCode')
+  detail=$(_ssm_invocation_field "$command_id" "$instance_id" 'StatusDetails')
+  err=$(_ssm_invocation_field    "$command_id" "$instance_id" 'StandardErrorContent')
+  out=$(_ssm_invocation_field    "$command_id" "$instance_id" 'StandardOutputContent')
+
+  # StatusDetails usually just repeats Status; only add it when it says more.
+  [[ "$detail" == "$status" ]] && detail=""
+  warn "SSM command failed on $instance_id (status: $status${detail:+, $detail}${code:+, exit code $code})"
+
+  if _has_content "$err"; then
+    say "[📄] stderr from the instance:"
+    printf '%s\n' "$err" | sed 's/^/       /'
+  fi
+  if _has_content "$out"; then
+    say "[📄] stdout from the instance:"
+    printf '%s\n' "$out" | sed 's/^/       /'
+  fi
+  if ! _has_content "$err" && ! _has_content "$out"; then
+    say "[ℹ️] The instance captured no output. Inspect the invocation directly:"
+    say "       aws ssm get-command-invocation --command-id $command_id \\"
+    say "         --instance-id $instance_id --region $AWS_REGION --profile $AWS_PROFILE"
+  fi
+
+  # One targeted hint, chosen by what the instance actually reported.
+  case "$err" in
+    *"command not found"*|*"aws: not found"*)
+      say "[💡] The AWS CLI isn't on PATH for user 'ubuntu' on the instance." ;;
+    *AccessDenied*|*"Access Denied"*|*Forbidden*)
+      say "[💡] The instance's IAM role needs read/write access to the '$S3_BUCKET' bucket."
+      say "     Credentials don't need configuring on the instance; the role is used." ;;
+    *"could not be found"*|*"Unable to locate credentials"*)
+      say "[💡] The instance has no usable 'ssm' AWS profile, and no role to fall back on." ;;
+    *NoSuchBucket*)
+      say "[💡] Bucket '$S3_BUCKET' doesn't exist in $AWS_REGION." ;;
+    *"Permission denied"*)
+      say "[💡] User 'ubuntu' can't read or write that path on the instance." ;;
+    *"No such file or directory"*|*"does not exist"*)
+      say "[💡] That path doesn't exist on the instance." ;;
+  esac
+}
+
+# Block until an SSM command finishes; report what went wrong if it fails.
 wait_for_ssm_command() {
-  local command_id="$1" status
+  local command_id="$1" instance_id="$2"
+  local status started=false pending_deadline=$(( SECONDS + SSM_PENDING_TIMEOUT ))
+
   say "[⏳] Waiting for SSM command ($command_id) to complete..."
 
   while true; do
-    status=$(aws ssm list-command-invocations "${AWS_ARGS[@]}" \
-      --command-id "$command_id" --details \
-      --query "CommandInvocations[0].Status" --output text)
+    status=$(_ssm_invocation_field "$command_id" "$instance_id" 'Status')
 
     case "$status" in
       Success) return 0 ;;
       Failed|Cancelled|TimedOut)
-        warn "SSM command failed with status: $status"
-        say "[ℹ️] Ensure the instance has AWS CLI installed in the home directory of the user 'ubuntu'"
-        say "[ℹ️] No need to configure AWS CLI on the instance; it uses the instance's IAM role."
-        say "[ℹ️] The role must allow access to the S3 bucket '$S3_BUCKET'."
+        report_ssm_failure "$command_id" "$instance_id" "$status"
         exit 1
         ;;
+      InProgress|Delayed) started=true ;;
     esac
+
+    # A command the agent never picks up would otherwise hang forever. Once it
+    # is running we stop counting: a big file may take as long as it takes.
+    if ! $started && (( SECONDS >= pending_deadline )); then
+      warn "Command is still ${status:-unregistered} after ${SSM_PENDING_TIMEOUT}s on $instance_id"
+      say "[💡] The SSM agent on the instance hasn't picked the command up. It's usually"
+      say "     stopped, or the instance has dropped out of Systems Manager. Check with:"
+      say "       aws ssm describe-instance-information --region $AWS_REGION \\"
+      say "         --profile $AWS_PROFILE --filters Key=InstanceIds,Values=$instance_id"
+      say "[ℹ️] Raise the wait with: SSM_PENDING_TIMEOUT=300 ssm-connect --scp ..."
+      exit 1
+    fi
     sleep 2
   done
 }
@@ -816,7 +895,8 @@ cmd_scp() {
     [[ "$remote_path" == */ ]] && remote_path="${remote_path}$(basename "$local_path")"
 
     say "[📤] Uploading local file to S3..."
-    aws s3 cp "$local_path" "$tmp_s3" "${AWS_ARGS[@]}"
+    aws s3 cp "$local_path" "$tmp_s3" "${AWS_ARGS[@]}" \
+      || die "Could not stage '$local_path' in s3://$S3_BUCKET (see the AWS error above)."
 
     say "[📦] Triggering SSM command to copy from S3 to instance..."
     command_id=$(aws ssm send-command "${AWS_ARGS[@]}" \
@@ -824,9 +904,13 @@ cmd_scp() {
       --document-name "AWS-RunShellScript" \
       --comment "ssm-connect scp upload" \
       --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$tmp_s3' '$remote_path' --profile=ssm\",\"sudo -u ubuntu aws s3 rm '$tmp_s3' --profile=ssm\"]" \
-      --query "Command.CommandId" --output text)
+      --query "Command.CommandId" --output text) \
+      || die "Could not start the SSM command on $instance_id (see the AWS error above).
+    The instance must be online and registered with Systems Manager."
+    [[ -n "$command_id" && "$command_id" != "None" ]] \
+      || die "Systems Manager returned no command id for $instance_id."
 
-    wait_for_ssm_command "$command_id"
+    wait_for_ssm_command "$command_id" "$instance_id"
     say "[✅] Upload complete."
   else
     # Append the remote basename when downloading into a directory.
@@ -840,15 +924,24 @@ cmd_scp() {
       --document-name "AWS-RunShellScript" \
       --comment "ssm-connect scp download" \
       --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$remote_path' '$tmp_s3' --profile=ssm\"]" \
-      --query "Command.CommandId" --output text)
+      --query "Command.CommandId" --output text) \
+      || die "Could not start the SSM command on $instance_id (see the AWS error above).
+    The instance must be online and registered with Systems Manager."
+    [[ -n "$command_id" && "$command_id" != "None" ]] \
+      || die "Systems Manager returned no command id for $instance_id."
 
-    wait_for_ssm_command "$command_id"
+    wait_for_ssm_command "$command_id" "$instance_id"
 
     say "[📥] Downloading file from S3..."
-    aws s3 cp "$tmp_s3" "$local_path" "${AWS_ARGS[@]}"
+    aws s3 cp "$tmp_s3" "$local_path" "${AWS_ARGS[@]}" \
+      || die "The instance staged the file, but downloading it from $tmp_s3 failed
+    (see the AWS error above). The staged copy is still there."
 
+    # A failed cleanup leaves a stray object but the transfer itself worked, so
+    # say so and carry on rather than reporting the whole download as failed.
     say "[🧹] Cleaning up S3..."
-    aws s3 rm "$tmp_s3" "${AWS_ARGS[@]}"
+    aws s3 rm "$tmp_s3" "${AWS_ARGS[@]}" >/dev/null \
+      || warn "Could not remove the staged copy $tmp_s3; delete it manually."
 
     say "[✅] Download complete."
   fi
