@@ -27,7 +27,11 @@ readonly S3_BUCKET="ssm-scp"
 # How long to wait (seconds) for the SSM agent to pick up a command before
 # giving up. Only the Pending phase is bounded — once the command is running,
 # we wait as long as it takes, since a large transfer legitimately can.
-readonly SSM_PENDING_TIMEOUT="${SSM_PENDING_TIMEOUT:-120}"
+readonly SSM_PENDING_TIMEOUT="${SSM_PENDING_TIMEOUT:-600}"
+# How long (seconds) the copy may run on the instance before SSM kills it.
+# AWS-RunShellScript defaults to 3600, which cuts large transfers short;
+# 172800 (48h) is the most the document accepts.
+readonly SSM_EXECUTION_TIMEOUT="${SSM_EXECUTION_TIMEOUT:-172800}"
 
 readonly AWS_CRED_FILE="$HOME/.aws/credentials"
 readonly AWS_CONFIG_FILE="$HOME/.aws/config"
@@ -476,6 +480,22 @@ run_sso_setup() {
   aws configure sso --profile "$AWS_PROFILE"
 }
 
+# Print a key's value from one [section] of ~/.aws/config, or nothing. Reads
+# the file directly: it's offline and fast, and `aws configure get` doesn't
+# follow a profile's sso_session into its [sso-session ...] block.
+_aws_config_get() {
+  local section="$1" key="$2"
+  [[ -f "$AWS_CONFIG_FILE" ]] || return 0
+  awk -v sec="[$section]" -v key="$key" '
+    /^[[:space:]]*\[/ { s = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); in_sec = (s == sec); next }
+    in_sec && (i = index($0, "=")) {
+      k = substr($0, 1, i - 1); v = substr($0, i + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (k == key) { print v; exit }
+    }
+  ' "$AWS_CONFIG_FILE"
+}
+
 # Echo "<account>\t<arn>" for the profile's current session; fail if it has no
 # usable credentials.
 _caller_identity() {
@@ -497,14 +517,18 @@ ensure_sso_login() {
   fi
 }
 
-# Read one field of a single-instance invocation. get-command-invocation (not
-# list-command-invocations) is what carries the command's exit code and its
-# captured stdout/stderr. Prints nothing if the invocation isn't queryable yet.
+# Read one field (a JMESPath under the invocation) of a single-instance
+# invocation; --details adds CommandPlugins with the exit code and captured
+# output. Prints nothing if the invocation isn't registered yet, and fails with
+# the AWS error on stderr if the call itself fails.
+#
+# Not get-command-invocation: the ssm-access-* roles aren't granted
+# ssm:GetCommandInvocation, and a denied status call reads as "never finished".
 _ssm_invocation_field() {
   local command_id="$1" instance_id="$2" field="$3" value
-  value=$(aws ssm get-command-invocation "${AWS_ARGS[@]}" \
-    --command-id "$command_id" --instance-id "$instance_id" \
-    --query "$field" --output text 2>/dev/null) || return 0
+  value=$(aws ssm list-command-invocations "${AWS_ARGS[@]}" \
+    --command-id "$command_id" --instance-id "$instance_id" --details \
+    --query "CommandInvocations[0].$field" --output text) || return 1
   # `--output text` renders a null field as the literal "None".
   [[ "$value" == "None" ]] && return 0
   printf '%s' "$value"
@@ -519,33 +543,30 @@ _has_content() { [[ -n "${1//[[:space:]]/}" ]]; }
 # matched against it rather than printed unconditionally.
 report_ssm_failure() {
   local command_id="$1" instance_id="$2" status="$3"
-  local code detail err out
+  local code="" detail="" output=""
 
-  code=$(_ssm_invocation_field   "$command_id" "$instance_id" 'ResponseCode')
-  detail=$(_ssm_invocation_field "$command_id" "$instance_id" 'StatusDetails')
-  err=$(_ssm_invocation_field    "$command_id" "$instance_id" 'StandardErrorContent')
-  out=$(_ssm_invocation_field    "$command_id" "$instance_id" 'StandardOutputContent')
+  # Best effort: we're already reporting a failure, so a field we can't read
+  # just drops out of the report.
+  code=$(_ssm_invocation_field   "$command_id" "$instance_id" 'CommandPlugins[0].ResponseCode') || true
+  detail=$(_ssm_invocation_field "$command_id" "$instance_id" 'StatusDetails') || true
+  # stdout then stderr (after a "----------ERROR-------" line), cut at 2500 chars.
+  output=$(_ssm_invocation_field "$command_id" "$instance_id" 'CommandPlugins[0].Output') || true
 
   # StatusDetails usually just repeats Status; only add it when it says more.
   [[ "$detail" == "$status" ]] && detail=""
   warn "SSM command failed on $instance_id (status: $status${detail:+, $detail}${code:+, exit code $code})"
 
-  if _has_content "$err"; then
-    say "[📄] stderr from the instance:"
-    printf '%s\n' "$err" | sed 's/^/       /'
-  fi
-  if _has_content "$out"; then
-    say "[📄] stdout from the instance:"
-    printf '%s\n' "$out" | sed 's/^/       /'
-  fi
-  if ! _has_content "$err" && ! _has_content "$out"; then
+  if _has_content "$output"; then
+    say "[📄] Output from the instance:"
+    printf '%s\n' "$output" | sed 's/^/       /'
+  else
     say "[ℹ️] The instance captured no output. Inspect the invocation directly:"
-    say "       aws ssm get-command-invocation --command-id $command_id \\"
+    say "       aws ssm list-command-invocations --command-id $command_id --details \\"
     say "         --instance-id $instance_id --region $AWS_REGION --profile $AWS_PROFILE"
   fi
 
   # One targeted hint, chosen by what the instance actually reported.
-  case "$err" in
+  case "$output" in
     *"command not found"*|*"aws: not found"*)
       say "[💡] The AWS CLI isn't on PATH for user 'ubuntu' on the instance." ;;
     *AccessDenied*|*"Access Denied"*|*Forbidden*)
@@ -570,7 +591,12 @@ wait_for_ssm_command() {
   say "[⏳] Waiting for SSM command ($command_id) to complete..."
 
   while true; do
-    status=$(_ssm_invocation_field "$command_id" "$instance_id" 'Status')
+    # The CLI already retries transient errors, so a failure here is one that
+    # stuck (expired SSO session, missing permission). Stop rather than poll a
+    # status we can't read.
+    status=$(_ssm_invocation_field "$command_id" "$instance_id" 'Status') \
+      || die "Could not read the status of SSM command $command_id (see the AWS error above).
+    The transfer may still be running on $instance_id."
 
     case "$status" in
       Success) return 0 ;;
@@ -589,7 +615,7 @@ wait_for_ssm_command() {
       say "     stopped, or the instance has dropped out of Systems Manager. Check with:"
       say "       aws ssm describe-instance-information --region $AWS_REGION \\"
       say "         --profile $AWS_PROFILE --filters Key=InstanceIds,Values=$instance_id"
-      say "[ℹ️] Raise the wait with: SSM_PENDING_TIMEOUT=300 ssm-connect --scp ..."
+      say "[ℹ️] Raise the wait with: SSM_PENDING_TIMEOUT=1800 ssm-connect --scp ..."
       exit 1
     fi
     sleep 2
@@ -635,6 +661,7 @@ Usage:
                                      Install zsh completion for ssm-connect
   ssm-connect --whats-new            Show what's new in the latest version
   ssm-connect --version              Show the installed version
+  ssm-connect --info                 Show current settings (AWS/SSO profile, timeouts)
   ssm-connect --uninstall            Uninstall ssm-connect
   ssm-connect --help         -h      Show this help
 EOF
@@ -716,6 +743,52 @@ cmd_version() {
   else
     warn "Version file not found. Please run: ssm-connect --update"
   fi
+}
+
+# "120" → "120s (2m)", "172800" → "172800s (48h)"; non-numbers pass through.
+_fmt_seconds() {
+  local s="$1"
+  [[ "$s" =~ ^[0-9]+$ ]] || { printf '%s' "$s"; return; }
+  if   (( s >= 3600 && s % 3600 == 0 )); then printf '%ss (%sh)' "$s" $(( s / 3600 ))
+  elif (( s >= 60 && s % 60 == 0 ));     then printf '%ss (%sm)' "$s" $(( s / 60 ))
+  else printf '%ss' "$s"
+  fi
+}
+
+cmd_info() {
+  local row='  %-18s %s\n' env_row='  %-18s %-15s %s\n'
+  local profile="profile $AWS_PROFILE" session start_url sso_region
+
+  # SSO settings live either in an [sso-session] block the profile points to,
+  # or (older CLI setups) inline in the profile itself.
+  session=$(_aws_config_get "$profile" sso_session)
+  if [[ -n "$session" ]]; then
+    start_url=$(_aws_config_get "sso-session $session" sso_start_url)
+    sso_region=$(_aws_config_get "sso-session $session" sso_region)
+  else
+    start_url=$(_aws_config_get "$profile" sso_start_url)
+    sso_region=$(_aws_config_get "$profile" sso_region)
+  fi
+
+  say "[ℹ️] ssm-connect $(_read_local_version)"
+  printf "$row"     "AWS profile"     "$AWS_PROFILE"
+  printf "$row"     "AWS region"      "$AWS_REGION"
+  if [[ -z "$session$start_url" ]]; then
+    printf "$row"   "SSO"             "not configured (run: ssm-connect --configure-sso)"
+  else
+    [[ -n "$session" ]] && printf "$row" "SSO session" "$session"
+    printf "$row"   "SSO start URL"   "${start_url:--}"
+    printf "$row"   "SSO region"      "${sso_region:--}"
+    printf "$row"   "SSO account"     "$(_aws_config_get "$profile" sso_account_id)"
+    printf "$row"   "SSO role"        "$(_aws_config_get "$profile" sso_role_name)"
+  fi
+  printf "$row"     "SCP bucket"      "$S3_BUCKET"
+  printf "$env_row" "SCP pickup wait" "$(_fmt_seconds "$SSM_PENDING_TIMEOUT")" \
+    "${C_DIM}set with SSM_PENDING_TIMEOUT${C_RESET}"
+  printf "$env_row" "SCP run limit"   "$(_fmt_seconds "$SSM_EXECUTION_TIMEOUT")" \
+    "${C_DIM}set with SSM_EXECUTION_TIMEOUT${C_RESET}"
+  printf "$row"     "Alias file"      "$ALIAS_FILE"
+  printf "$row"     "Install path"    "$SCRIPT_PATH"
 }
 
 cmd_whats_new() {
@@ -903,7 +976,7 @@ cmd_scp() {
       --instance-ids "$instance_id" \
       --document-name "AWS-RunShellScript" \
       --comment "ssm-connect scp upload" \
-      --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$tmp_s3' '$remote_path' --profile=ssm\",\"sudo -u ubuntu aws s3 rm '$tmp_s3' --profile=ssm\"]" \
+      --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$tmp_s3' '$remote_path' --profile=ssm --only-show-errors\",\"sudo -u ubuntu aws s3 rm '$tmp_s3' --profile=ssm --only-show-errors\"],executionTimeout=[\"$SSM_EXECUTION_TIMEOUT\"]" \
       --query "Command.CommandId" --output text) \
       || die "Could not start the SSM command on $instance_id (see the AWS error above).
     The instance must be online and registered with Systems Manager."
@@ -923,7 +996,7 @@ cmd_scp() {
       --instance-ids "$instance_id" \
       --document-name "AWS-RunShellScript" \
       --comment "ssm-connect scp download" \
-      --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$remote_path' '$tmp_s3' --profile=ssm\"]" \
+      --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$remote_path' '$tmp_s3' --profile=ssm --only-show-errors\"],executionTimeout=[\"$SSM_EXECUTION_TIMEOUT\"]" \
       --query "Command.CommandId" --output text) \
       || die "Could not start the SSM command on $instance_id (see the AWS error above).
     The instance must be online and registered with Systems Manager."
@@ -1084,6 +1157,7 @@ main() {
     --unset-group)             shift; cmd_unset_group "$@" ;;
     --list-aliases|-l)         cmd_list_aliases ;;
     --version)                 cmd_version ;;
+    --info)                    cmd_info ;;
     --whats-new)               cmd_whats_new ;;
     --configure-sso)           shift; cmd_configure_sso "$@" ;;
     --check-update)            cmd_check_update ;;

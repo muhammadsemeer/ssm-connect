@@ -18,7 +18,7 @@ _ssm_connect() {
   local opts="--add-alias --remove-alias --list-aliases --set-group \
 --unset-group --scp --configure-sso --check-update --update \
 --install-bash-completion --install-zsh-completion --help --version \
---uninstall --whats-new"
+--uninstall --whats-new --info"
 
   # Helpers that read the alias file (one entry per line: "alias id [group]")
   _ssm_aliases() {

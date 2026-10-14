@@ -30,6 +30,7 @@ options=(
   '--install-zsh-completion:Install zsh completion'
   '--whats-new:Show release notes'
   '--version:Show installed version'
+  '--info:Show current settings'
   '--uninstall:Uninstall ssm-connect'
   '--help:Show help'
   '-h:Show help'

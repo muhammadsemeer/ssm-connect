@@ -174,6 +174,18 @@ Requirements on the instance:
 - AWS CLI installed (used as user `ubuntu`)
 - An AWS profile named `ssm` with access to the `ssm-scp` bucket, **or** an attached IAM role with equivalent permissions
 
+### Timeouts
+
+| Variable | Default | What it bounds |
+|---|---|---|
+| `SSM_PENDING_TIMEOUT` | `600` (10m) | Seconds to wait for the instance's SSM agent to pick up the command |
+| `SSM_EXECUTION_TIMEOUT` | `172800` (48h, the AWS maximum) | Seconds the copy may run on the instance before SSM stops it |
+
+```bash
+SSM_PENDING_TIMEOUT=1800 ssm-connect --scp ./big.tar.gz addons:/home/ubuntu/
+ssm-connect --info   # show the values currently in effect
+```
+
 ---
 
 ## Updates

@@ -130,3 +130,17 @@
 - Local failures on the `--scp` path no longer abort with no explanation: staging the file in S3, a rejected `send-command` (including an empty command id), and the post-transfer download from S3 each say which step failed and what to check
 - A failed S3 cleanup after a successful download now warns and names the leftover object instead of failing the whole transfer
 - `--scp` no longer waits forever when the SSM agent never picks up a command. Only the Pending phase is bounded (120s, override with `SSM_PENDING_TIMEOUT`); once the command is running the wait stays unbounded, so large transfers aren't cut short
+
+## [2.7.0] - 2026-10-14
+### Added
+- `ssm-connect --info` prints the settings in effect: version, AWS profile and region, the SSO session, start URL, account and role from `~/.aws/config`, the `--scp` bucket and both `--scp` timeouts, and the alias file and install paths. It reads the config file directly, so it's instant and works offline; with no SSO profile set up it says so and points to `--configure-sso`
+- Bash and zsh completion for `--info`
+
+### Fixed
+- `--scp` works again with the `ssm-access-*` roles. 2.6.1 read the command's status with `get-command-invocation`, which those roles aren't allowed to call, and ignored the error — so a transfer that had already succeeded on the instance looked like it never started. The wait ran out with `Command is still unregistered after 120s`, and a download never fetched the file. Status now comes from `list-command-invocations --details`, which the roles can call and which carries the same exit code and output for failure reports
+- If the status check itself fails (e.g. an expired SSO session or a missing permission), `--scp` now stops with the AWS error instead of waiting on a status it can't read
+- A failed transfer's real error is no longer cut off. The instance-side `aws s3 cp`/`rm` now run with `--only-show-errors`: their progress lines filled the 2,500 characters of output SSM returns before the error was reached
+- Long `--scp` transfers are no longer killed after 1 hour. The SSM command now gets a 48-hour execution limit (the most `AWS-RunShellScript` allows) instead of the 1-hour default; override with `SSM_EXECUTION_TIMEOUT`
+
+### Changed
+- The wait for the SSM agent to pick up an `--scp` command now defaults to 10 minutes (was 120s); override with `SSM_PENDING_TIMEOUT`
