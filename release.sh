@@ -20,6 +20,9 @@ CHANGELOG.md section as release notes.
 
   $0            Use version from ./version
   $0 2.0.1      Release v2.0.1 explicitly
+
+gh runs as the owner of the origin repo when gh has a login for that
+account, whichever account is active. Set GH_TOKEN to override.
 EOF
   exit 1
 }
@@ -59,6 +62,28 @@ case $# in
 esac
 VERSION="${VERSION//[[:space:]]/}"
 TAG="v$VERSION"
+
+# === GitHub account ===
+# gh otherwise acts as its active account, which may have no write access to
+# this repo, and GitHub answers that with a bare 404. So use the repo owner's
+# login, when gh has one. GH_REPO names the repo explicitly, because origin may
+# use an SSH host alias (e.g. github_personal:owner/repo.git).
+ORIGIN_URL=$(git remote get-url origin) || die "No 'origin' remote."
+REPO=$(sed -E 's#\.git$##; s#^.*[:/]([^/:]+/[^/:]+)$#\1#' <<<"$ORIGIN_URL")
+[[ "$REPO" == */* ]] || die "Can't read owner/repo from origin: $ORIGIN_URL"
+OWNER="${REPO%%/*}"
+export GH_REPO="$REPO"
+
+if [[ -n "${GH_TOKEN:-}" ]]; then
+  say "[👤] Using GH_TOKEN from the environment."
+elif GH_TOKEN=$(gh auth token --user "$OWNER" 2>/dev/null) && [[ -n "$GH_TOKEN" ]]; then
+  export GH_TOKEN
+  say "[👤] Using gh account $OWNER (owner of $REPO)."
+else
+  unset GH_TOKEN
+  warn "gh has no login for $OWNER, so its active account is used; it needs write access to $REPO."
+  warn "To release as $OWNER: gh auth login, signing in as $OWNER."
+fi
 
 # === Verify tag exists locally ===
 git rev-parse "$TAG" >/dev/null 2>&1 || die "Tag $TAG does not exist locally.
