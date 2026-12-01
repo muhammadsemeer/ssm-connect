@@ -1,2 +1,5 @@
 .idea/
 .telegram.env
+
+# Local copies of AWS notices and other mail; they carry account details.
+*.eml

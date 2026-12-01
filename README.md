@@ -209,6 +209,8 @@ ssm-connect --update-plugin
 
 The script also runs a background version check once per day and shows an update hint at the top of any command when a new release is available.
 
+`--update` downloads the release from its git tag and checks each file's signature against the release key built into `ssm-connect`. It refuses anything that doesn't verify, so a change pushed to the repository can't reach you unless it was released and signed. Verifying needs `ssh-keygen`, which comes with OpenSSH on macOS and Linux.
+
 **session-manager-plugin 1.2.764.0 or later is required from 28 May 2027.** AWS refuses sessions from older plugins after that date. If yours is older, connecting (and `--update`) warns and offers to update it on the spot, and `--update-plugin` does the same at any time. `--scp` doesn't use the plugin.
 
 ---

@@ -58,8 +58,9 @@ ssm-connect-dev --help
 | File | Purpose |
 | --- | --- |
 | `ssm-connect.sh` | Main CLI script (everything lives here) |
-| `install.sh` | One-liner installer — downloads `ssm-connect.sh` to `/usr/local/bin` |
-| `update-version.sh` | Maintainer helper for bumping the version and updating the changelog |
+| `install.sh` | One-liner installer — downloads the latest tagged `ssm-connect.sh` to `/usr/local/bin` (`/opt/homebrew/bin` on Apple Silicon) |
+| `update-version.sh` | Maintainer helper: bumps the version, signs the release files, commits and tags |
+| `*.sig` | SSH signatures of the release files. `--update` and the completion installers refuse a file whose signature doesn't verify against `RELEASE_SIGNERS` in `ssm-connect.sh` |
 | `version` | Current released version (single line) |
 | `CHANGELOG.md` | Keep-a-Changelog style release notes |
 | `README.md` | User-facing docs |
@@ -133,7 +134,9 @@ If you add a new command or flag, also test:
 
 ### Changelog
 
-For anything user-visible (new feature, fix, behavior change), add an entry under a new version heading in `CHANGELOG.md`. Maintainers handle the version bump and release via `update-version.sh`, so you don't need to touch `version`.
+For anything user-visible (new feature, fix, behavior change), add an entry under a new version heading in `CHANGELOG.md`. Maintainers handle the version bump and release via `update-version.sh`, so you don't need to touch `version` or the `.sig` files.
+
+`update-version.sh` signs `ssm-connect.sh`, `CHANGELOG.md` and both completion scripts with the release key (`~/.ssh/github_personal`, or `SSM_CONNECT_SIGNING_KEY`). It asks for the key's passphrase once, and refuses to run while any of those files has uncommitted changes, because a signature must match what is committed. To rotate the key, add the new public key as a second line in `RELEASE_SIGNERS`, release that signed with the old key, then remove the old line in a later release.
 
 Format:
 

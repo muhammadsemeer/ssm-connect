@@ -60,13 +60,71 @@ if $DRY_RUN; then
   exit 0
 fi
 
+# === Signing setup ===
+# ssm-connect --update and its completion installers refuse any file whose
+# signature doesn't verify against RELEASE_SIGNERS in ssm-connect.sh, so every
+# file they download is signed here, with the matching private key.
+readonly SIGNING_KEY="${SSM_CONNECT_SIGNING_KEY:-$HOME/.ssh/github_personal}"
+readonly SIGNED_FILES=(ssm-connect.sh CHANGELOG.md completions/ssm-connect.bash completions/ssm-connect.zsh)
+
+cd "$GIT_REPO_PATH"
+command -v ssh-keygen >/dev/null || die "ssh-keygen (OpenSSH) is needed to sign the release."
+[[ -f "$SIGNING_KEY" ]] || die "Signing key $SIGNING_KEY not found. Set SSM_CONNECT_SIGNING_KEY."
+# A signature covers the working tree, but only the commit is released.
+git diff --quiet HEAD -- "${SIGNED_FILES[@]}" \
+  || die "Commit your changes to ${SIGNED_FILES[*]} first; the release signs them as committed."
+
+# The public key(s) clients trust, as an allowed_signers file.
+SIGNERS_FILE=$(mktemp)
+AGENT_STARTED=false
+cleanup() {
+  rm -f "$SIGNERS_FILE"
+  if $AGENT_STARTED; then ssh-agent -k >/dev/null 2>&1 || true; fi
+}
+trap cleanup EXIT
+awk "
+  /^readonly RELEASE_SIGNERS='/ { f = 1; sub(/^readonly RELEASE_SIGNERS='/, \"\") }
+  f { if (sub(/'\$/, \"\")) { print; exit } print }
+" ssm-connect.sh > "$SIGNERS_FILE"
+[[ -s "$SIGNERS_FILE" ]] || die "Could not read RELEASE_SIGNERS from ssm-connect.sh."
+
 # === File updates ===
 echo "$NEW_VERSION" > "$GIT_VERSION_FILE"
 say "[✅] Updated version file."
 
+# === Sign the release ===
+# A throwaway agent holds the key, so its passphrase is asked for once.
+say "[🔏] Signing ${SIGNED_FILES[*]} with $SIGNING_KEY..."
+# Put back the version file and any signatures from the last release.
+undo_bump() {
+  local s
+  git checkout -q -- version
+  for s in "${SIGNED_FILES[@]/%/.sig}"; do
+    git checkout -q -- "$s" 2>/dev/null || rm -f "$s"
+  done
+}
+eval "$(ssh-agent -s)" >/dev/null
+AGENT_STARTED=true
+if ! ssh-add -q "$SIGNING_KEY"; then
+  undo_bump
+  die "Could not load the signing key; the version was not bumped."
+fi
+# Given the public half, ssh-keygen signs through the agent.
+SIGN_WITH="$SIGNING_KEY"
+[[ -f "$SIGNING_KEY.pub" ]] && SIGN_WITH="$SIGNING_KEY.pub"
+for f in "${SIGNED_FILES[@]}"; do
+  rm -f "$f.sig"
+  if ! ssh-keygen -q -Y sign -f "$SIGN_WITH" -n ssm-connect "$f" \
+    || ! ssh-keygen -Y verify -f "$SIGNERS_FILE" -I ssm-connect-release -n ssm-connect \
+         -s "$f.sig" < "$f" >/dev/null 2>&1; then
+    undo_bump
+    die "Signing $f failed, or $SIGNING_KEY isn't a key in RELEASE_SIGNERS (ssm-connect.sh). Nothing was committed."
+  fi
+done
+say "[✅] Signed and verified."
+
 # === Git commit, tag & push ===
-cd "$GIT_REPO_PATH"
-git add version
+git add version "${SIGNED_FILES[@]/%/.sig}"
 git commit -m "chore: bump version to $NEW_VERSION"
 
 if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then

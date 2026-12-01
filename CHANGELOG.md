@@ -155,3 +155,21 @@
 
 ### Changed
 - `install.sh` now upgrades a `session-manager-plugin` older than 1.2.764.0 instead of skipping it because one is installed. It prints the plugin version it ends up with, and warns if that is still too old
+
+## [2.9.0] - 2026-12-01
+### Note
+- **Apple Silicon Macs:** `--update` never actually updated you. It wrote the new version to `/usr/local/bin`, while the copy that runs is in `/opt/homebrew/bin`. Re-run the installer once to get onto this version: `curl -fsSL https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master/install.sh | bash`
+
+### Security
+- `--update` and the completion installers now download from the release's git tag instead of `master`, and refuse any file whose SSH signature doesn't verify against the release key built into ssm-connect. A change pushed to the repository, or a hijacked GitHub account, can't reach you unless it was released and signed. Verifying uses `ssh-keygen`, which comes with OpenSSH
+- `--scp` no longer lets a crafted local file name run commands on the instance. Uploading into a directory (`alias:/path/`) appended the file's name after the remote path was checked, so a name containing a quote broke out of the command that runs as root
+- `--scp` stages files in S3 under a random 128-bit name instead of a timestamp and a 15-bit number, since the bucket is shared with many instance roles. Each transfer is now checksummed (SHA-256) where the file starts and checked where it lands. An upload is written beside the destination and only renamed over it once the checksum matches. The staged copy is removed however the transfer ends, including when it fails
+- `install.sh` downloads into a private temporary directory instead of fixed `/tmp` paths. It runs as root on Linux, so another local user could swap the AWS CLI installer it ran from `/tmp/aws`
+- The update banner and last-check files moved from the shared `/tmp` to `~/.cache/ssm-connect/`, so another account on the same machine can't plant the banner text or block it
+
+### Fixed
+- `--update` and `--uninstall` now act on the copy of ssm-connect that actually runs, so Apple Silicon Macs (installed to `/opt/homebrew/bin`) update correctly. `--uninstall` removes every installed copy, and `install.sh` removes the stale `/usr/local/bin` copy older updates left behind
+- `--uninstall` no longer damages `~/.aws/config`. It deleted the header of the section after its profile, usually `[sso-session …]`, which broke every other profile using that session
+- `--scp` uploading to an existing directory without a trailing `/` now says so, instead of leaving an oddly named file inside it. `~/` in a remote path means `/home/ubuntu/`, and a remote path may no longer start with `-`
+- `--update-plugin` and `install.sh` detect Arch from `/etc/os-release`'s `ID`/`ID_LIKE` instead of any mention of "arch" in that file. They install the `.rpm` on RPM-based distributions and the ARM builds on ARM Linux, instead of assuming a Debian x86 machine
+- `install.sh` installs the latest tagged release rather than whatever is on `master`. It finds the user's home with `getent`/`dscl` instead of `eval`, and sets ownership to the user's own login group instead of assuming a group with the same name

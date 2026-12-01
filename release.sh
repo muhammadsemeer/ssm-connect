@@ -89,6 +89,11 @@ fi
 git rev-parse "$TAG" >/dev/null 2>&1 || die "Tag $TAG does not exist locally.
     Run ./update-version.sh patch|minor|major to create it."
 
+# update-version.sh signs every release; ssm-connect 2.9.0 and later refuse to
+# update to one without signatures.
+git cat-file -e "$TAG:ssm-connect.sh.sig" 2>/dev/null \
+  || warn "$TAG has no ssm-connect.sh.sig: ssm-connect 2.9.0 and later will refuse to update to it."
+
 # === Push tag if missing on remote ===
 if ! git ls-remote --tags origin "refs/tags/$TAG" | grep -q "$TAG"; then
   warn "Tag $TAG is not on origin yet."

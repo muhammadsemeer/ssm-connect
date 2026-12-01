@@ -21,8 +21,13 @@ readonly CONFIG_DIR="$HOME/.ssm-connect"
 readonly ALIAS_FILE="$CONFIG_DIR/aliases"
 readonly VERSION_FILE="$CONFIG_DIR/version"
 readonly CHANGELOG_PATH="$CONFIG_DIR/CHANGELOG.md"
-readonly USAGE_FILE="$HOME/.cache/ssm-connect/usage"
-readonly SCRIPT_PATH="/usr/local/bin/ssm-connect"
+readonly CACHE_DIR="$HOME/.cache/ssm-connect"
+readonly USAGE_FILE="$CACHE_DIR/usage"
+# The installed copy, wherever it is: install.sh puts it in /opt/homebrew/bin
+# on Apple Silicon Macs and /usr/local/bin elsewhere. --update and --uninstall
+# act on the one that runs, the first on PATH.
+SCRIPT_PATH=$(command -v ssm-connect 2>/dev/null || true)
+readonly SCRIPT_PATH="${SCRIPT_PATH:-/usr/local/bin/ssm-connect}"
 readonly S3_BUCKET="ssm-scp"
 # How long to wait (seconds) for the SSM agent to pick up a command before
 # giving up. Only the Pending phase is bounded — once the command is running,
@@ -40,15 +45,26 @@ readonly PLUGIN_DOCS_URL="https://docs.aws.amazon.com/systems-manager/latest/use
 readonly AWS_CRED_FILE="$HOME/.aws/credentials"
 readonly AWS_CONFIG_FILE="$HOME/.aws/config"
 
-readonly REPO_RAW="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master"
+readonly REPO_RAW_ROOT="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect"
+readonly REPO_RAW="$REPO_RAW_ROOT/master"
+# master only says which version is latest; the files themselves are fetched
+# from that version's tag (_fetch_release_file).
 readonly REMOTE_VERSION_URL="$REPO_RAW/version"
-readonly SCRIPT_URL="$REPO_RAW/ssm-connect.sh"
-readonly REMOTE_CHANGELOG_URL="$REPO_RAW/CHANGELOG.md"
-readonly COMPLETION_URL="$REPO_RAW/completions/ssm-connect.bash"
-readonly COMPLETION_ZSH_URL="$REPO_RAW/completions/ssm-connect.zsh"
 
-readonly UPDATE_INFO_FILE="${TMPDIR:-/tmp}/ssm-connect-update-info"
-readonly LAST_CHECK_FILE="${TMPDIR:-/tmp}/ssm-connect-last-check"
+# Release files are signed with this SSH key (update-version.sh runs
+# ssh-keygen -Y sign), and --update and the completion installers refuse any
+# file whose signature doesn't verify. So a push to the repo, or a hijacked
+# GitHub account, can't ship code without the private key. To rotate it, add
+# the new key as a second line in a release signed with the old one, and drop
+# the old line a release later.
+readonly RELEASE_SIGNER_ID="ssm-connect-release"
+readonly RELEASE_SIG_NAMESPACE="ssm-connect"
+readonly RELEASE_SIGNERS='ssm-connect-release namespaces="ssm-connect" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDJ4q1qyATmBdW8RBsWaLEVvCif3dXOWkD7Nl3Is0OsC'
+
+# Per user, not in a shared /tmp, where another account could plant the
+# banner text shown here or block writing it.
+readonly UPDATE_INFO_FILE="$CACHE_DIR/update-info"
+readonly LAST_CHECK_FILE="$CACHE_DIR/last-check"
 
 # Colours, populated by setup_colors() once we know whether stdout is a TTY.
 C_GRP=""; C_DIM=""; C_HDR=""; C_RESET=""
@@ -73,7 +89,7 @@ setup_colors() {
 # Runtime setup
 # ============================================================================
 init_runtime() {
-  mkdir -p "$CONFIG_DIR"
+  mkdir -p "$CONFIG_DIR" "$CACHE_DIR"
   touch "$ALIAS_FILE"
   chmod 600 "$ALIAS_FILE"
   setup_colors
@@ -138,6 +154,35 @@ _fetch_remote_version() {
   remote=$(_normalize_version "$remote")
   [[ -n "$remote" ]] || return 1
   echo "$remote"
+}
+
+# Verify <file> against its detached SSH signature <sig> and RELEASE_SIGNERS.
+_verify_signature() {
+  local file="$1" sig="$2" signers rc=0
+  command -v ssh-keygen &>/dev/null || { warn "ssh-keygen (OpenSSH) is needed to verify downloads."; return 1; }
+  signers=$(mktemp "${TMPDIR:-/tmp}/ssm-connect-signers.XXXXXX")
+  printf '%s\n' "$RELEASE_SIGNERS" > "$signers"
+  ssh-keygen -Y verify -f "$signers" -I "$RELEASE_SIGNER_ID" -n "$RELEASE_SIG_NAMESPACE" \
+    -s "$sig" < "$file" >/dev/null 2>&1 || rc=1
+  rm -f "$signers"
+  return "$rc"
+}
+
+# Download <path> as released in v<version> into <dest>, and fail, saying why,
+# unless its signature (<path>.sig in the same release) verifies.
+_fetch_release_file() {
+  local version="$1" path="$2" dest="$3" sig rc=0
+  local url="$REPO_RAW_ROOT/v$version/$path"
+  sig=$(mktemp "${TMPDIR:-/tmp}/ssm-connect-sig.XXXXXX")
+  if ! curl -fsSL "$url" -o "$dest" || ! curl -fsSL "$url.sig" -o "$sig"; then
+    warn "Could not download $path for v$version."
+    rc=1
+  elif ! _verify_signature "$dest" "$sig"; then
+    warn "$path in v$version is not signed by the ssm-connect release key; refusing it."
+    rc=1
+  fi
+  rm -f "$sig"
+  return "$rc"
 }
 
 # Refresh the update banner file. Returns:
@@ -246,13 +291,19 @@ install_completion() {
     sudo_cmd="sudo"
   fi
 
-  if $sudo_cmd curl -fsSL "$COMPLETION_URL" -o "$completion_dir/ssm-connect" 2>/dev/null; then
+  # Shells source this file, so it is code: fetched from the installed
+  # version's release and signature-checked like the script itself.
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/ssm-connect-completion.XXXXXX")
+  if _fetch_release_file "$(_read_local_version)" completions/ssm-connect.bash "$tmp" \
+    && $sudo_cmd install -m 0644 "$tmp" "$completion_dir/ssm-connect"; then
     say "[✅] Bash completion installed to $completion_dir/ssm-connect"
     say "[ℹ️] Restart your shell or run: source $completion_dir/ssm-connect"
     completion_macos_hint
   else
-    say "[ℹ️] Skipped bash completion (download failed)."
+    say "[ℹ️] Skipped bash completion (download or signature check failed)."
   fi
+  rm -f "$tmp"
 }
 
 # Detect a zsh site-functions directory (one that's normally on $fpath), or
@@ -292,7 +343,11 @@ install_zsh_completion() {
     sudo_cmd="sudo"
   fi
 
-  if $sudo_cmd curl -fsSL "$COMPLETION_ZSH_URL" -o "$dir/_ssm-connect" 2>/dev/null; then
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/ssm-connect-completion.XXXXXX")
+  if _fetch_release_file "$(_read_local_version)" completions/ssm-connect.zsh "$tmp" \
+    && $sudo_cmd install -m 0644 "$tmp" "$dir/_ssm-connect"; then
+    rm -f "$tmp"
     say "[✅] Zsh completion installed to $dir/_ssm-connect"
     say "[ℹ️] zsh loads it once $dir is on \$fpath and compinit has run. Refresh with:"
     say "       rm -f ~/.zcompdump*; autoload -Uz compinit && compinit"
@@ -301,7 +356,8 @@ install_zsh_completion() {
       say '       FPATH="$(brew --prefix)/share/zsh/site-functions:$FPATH"'
     fi
   else
-    say "[ℹ️] Skipped zsh completion (download failed)."
+    rm -f "$tmp"
+    say "[ℹ️] Skipped zsh completion (download or signature check failed)."
   fi
 }
 
@@ -328,12 +384,13 @@ do_update() {
   # :- guards are extra insurance.
   trap 'rm -f "${tmp_script:-}" "${tmp_version:-}" "${tmp_changelog:-}"; trap - RETURN' RETURN
 
-  if ! curl -fsSL "$SCRIPT_URL"           -o "$tmp_script"    \
-    || ! curl -fsSL "$REMOTE_VERSION_URL"   -o "$tmp_version"   \
-    || ! curl -fsSL "$REMOTE_CHANGELOG_URL" -o "$tmp_changelog"; then
-    warn "Download failed; no changes were made."
+  # From the release's tag, each file checked against its signature.
+  if ! _fetch_release_file "$new_version" ssm-connect.sh "$tmp_script" \
+    || ! _fetch_release_file "$new_version" CHANGELOG.md "$tmp_changelog"; then
+    warn "No changes were made."
     return 1
   fi
+  printf '%s\n' "$new_version" > "$tmp_version"
 
   if [[ ! -s "$tmp_script" ]]; then
     warn "Downloaded script is empty; aborting."
@@ -435,6 +492,8 @@ validate_instance_id() {
 validate_remote_path() {
   local p="$1" leftover
   [[ -n "$p" ]] || die "Remote path is empty."
+  # aws s3 cp on the instance would read it as an option.
+  [[ "$p" != -* ]] || die "Remote path may not start with '-': $p"
   # Strip the allowed characters; anything left over is disallowed. Done with
   # tr (not ${p//[...]/}) because a '/' inside a substitution pattern would
   # terminate the pattern early.
@@ -638,9 +697,14 @@ _plugin_too_old() {
   [[ -n "$1" && "$(_version_cmp "$1" "$MIN_PLUGIN_VERSION")" == "-1" ]]
 }
 
+# Arch or a derivative (Manjaro, EndeavourOS, …), by os-release's ID/ID_LIKE.
+_is_arch_linux() {
+  ( . /etc/os-release 2>/dev/null && [[ "${ID:-}" == arch || " ${ID_LIKE:-} " == *" arch "* ]] )
+}
+
 # Install AWS's latest session-manager-plugin over whatever is there, the way
-# install.sh does: the .pkg on macOS, the AUR package on Arch, the .deb on other
-# Linux. Repeated here rather than shared, because this file must stay
+# install.sh does: the .pkg on macOS, the AUR package on Arch, the .deb or .rpm
+# on other Linux. Repeated here rather than shared, because this file must stay
 # self-contained. Returns 1, after saying why, unless the plugin ends up at
 # MIN_PLUGIN_VERSION or later.
 upgrade_plugin() {
@@ -659,15 +723,23 @@ upgrade_plugin() {
         || rc=1
       ;;
     Linux)
-      if grep -qi 'arch' /etc/os-release 2>/dev/null; then
+      local deb="ubuntu_64bit" rpm="linux_64bit"
+      [[ "$(uname -m)" == "aarch64" ]] && { deb="ubuntu_arm64"; rpm="linux_arm64"; }
+      if _is_arch_linux; then
         # makepkg builds as you and calls sudo pacman itself.
         git clone -q --depth=1 https://aur.archlinux.org/aws-session-manager-plugin.git "$tmp/aur" \
           && (cd "$tmp/aur" && makepkg -si --noconfirm) \
           || rc=1
-      else
-        curl -fsSL "$base/ubuntu_64bit/session-manager-plugin.deb" -o "$tmp/plugin.deb" \
+      elif command -v dpkg &>/dev/null; then
+        curl -fsSL "$base/$deb/session-manager-plugin.deb" -o "$tmp/plugin.deb" \
           && sudo dpkg -i "$tmp/plugin.deb" >/dev/null \
           || rc=1
+      elif command -v rpm &>/dev/null; then
+        curl -fsSL "$base/$rpm/session-manager-plugin.rpm" -o "$tmp/plugin.rpm" \
+          && sudo rpm -U --replacepkgs "$tmp/plugin.rpm" \
+          || rc=1
+      else
+        rc=1
       fi
       ;;
     *) rc=1 ;;
@@ -940,13 +1012,16 @@ cmd_update_plugin() {
 cmd_uninstall() {
   say "[🗑️] Uninstalling ssm-connect..."
 
-  # Remove CLI
-  if [[ -f "$SCRIPT_PATH" ]]; then
-    sudo rm -f "$SCRIPT_PATH"
-    say "[✅] Removed CLI: $SCRIPT_PATH"
-  else
-    say "[ℹ️] CLI script not found at $SCRIPT_PATH"
-  fi
+  # Remove CLI: the running copy, and any other one install.sh or an older
+  # --update put in the standard places (both can exist on Apple Silicon).
+  local p removed=false
+  for p in "$SCRIPT_PATH" /usr/local/bin/ssm-connect /opt/homebrew/bin/ssm-connect; do
+    [[ -f "$p" ]] || continue
+    sudo rm -f "$p"
+    say "[✅] Removed CLI: $p"
+    removed=true
+  done
+  $removed || say "[ℹ️] CLI script not found at $SCRIPT_PATH"
 
   # Remove bash completion
   local comp_dir
@@ -968,24 +1043,22 @@ cmd_uninstall() {
     say "[✅] Removed zsh completion: $zsh_dir/_ssm-connect"
   fi
 
-  # Remove config
+  # Remove config and cache
   if [[ -d "$CONFIG_DIR" ]]; then
     rm -rf "$CONFIG_DIR"
     say "[✅] Removed config dir: $CONFIG_DIR"
   else
     say "[ℹ️] Config directory not found: $CONFIG_DIR"
   fi
+  rm -rf "$CACHE_DIR"
 
-  # Remove AWS profile credentials/config
-  if [[ -f "$AWS_CRED_FILE" ]] && grep -q "^\[$AWS_PROFILE\]" "$AWS_CRED_FILE"; then
-    sed -i.bak "/^\[$AWS_PROFILE\]/,/^\[/d" "$AWS_CRED_FILE"
-    say "[✅] Removed credentials for profile: $AWS_PROFILE"
+  # Remove only this profile's sections: the [sso-session] block and every
+  # other profile stay intact.
+  if grep -qs "^\[$AWS_PROFILE\]" "$AWS_CRED_FILE" \
+    || grep -qs "^\[profile $AWS_PROFILE\]" "$AWS_CONFIG_FILE"; then
+    _remove_profile_sections
+    say "[✅] Removed AWS profile '$AWS_PROFILE' (other profiles untouched)."
   fi
-  if [[ -f "$AWS_CONFIG_FILE" ]] && grep -q "^\[profile $AWS_PROFILE\]" "$AWS_CONFIG_FILE"; then
-    sed -i.bak "/^\[profile $AWS_PROFILE\]/,/^\[/d" "$AWS_CONFIG_FILE"
-    say "[✅] Removed config for profile: $AWS_PROFILE"
-  fi
-  rm -f "$AWS_CRED_FILE.bak" "$AWS_CONFIG_FILE.bak" 2>/dev/null || true
 
   say "[🧹] Uninstall complete."
 }
@@ -1028,6 +1101,47 @@ cmd_configure_sso() {
   say "[ℹ️] Run 'ssm-connect' to pick an instance, or 'ssm-connect <alias>' to connect directly."
 }
 
+# Lowercase hex from <bytes> random bytes.
+_random_hex() {
+  od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'
+}
+
+_sha256() {
+  if command -v sha256sum &>/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi \
+    | awk '{print $1}'
+}
+
+# The S3 object an --scp transfer is staged in, until it's removed. Removed on
+# exit too, so a failed or interrupted transfer doesn't leave a copy behind.
+SCP_STAGED=""
+_scp_cleanup() {
+  [[ -n "$SCP_STAGED" ]] || return 0
+  aws s3 rm "$SCP_STAGED" "${AWS_ARGS[@]}" >/dev/null 2>&1 \
+    || warn "Could not remove the staged copy $SCP_STAGED; delete it manually."
+  SCP_STAGED=""
+}
+
+# Run shell lines on an instance as root through AWS-RunShellScript, and print
+# the command id. jq builds the parameters, so the lines need no escaping for
+# the AWS CLI; anything interpolated into them must already be safe for sh.
+_scp_send_command() {
+  local instance_id="$1" comment="$2" params command_id
+  shift 2
+  params=$(jq -cn --arg timeout "$SSM_EXECUTION_TIMEOUT" \
+    '{commands: $ARGS.positional, executionTimeout: [$timeout]}' --args "$@")
+  command_id=$(aws ssm send-command "${AWS_ARGS[@]}" \
+    --instance-ids "$instance_id" \
+    --document-name "AWS-RunShellScript" \
+    --comment "$comment" \
+    --parameters "$params" \
+    --query "Command.CommandId" --output text) \
+    || die "Could not start the SSM command on $instance_id (see the AWS error above).
+    The instance must be online and registered with Systems Manager."
+  [[ -n "$command_id" && "$command_id" != "None" ]] \
+    || die "Systems Manager returned no command id for $instance_id."
+  printf '%s\n' "$command_id"
+}
+
 cmd_scp() {
   (( $# == 2 )) || {
     warn "Usage: ssm-connect --scp <source> <destination>"
@@ -1036,7 +1150,7 @@ cmd_scp() {
     say  "           Download: ssm-connect --scp myserver:/home/ubuntu/file.txt ./"
     exit 1
   }
-  require_tools aws
+  require_tools aws jq
 
   local source="$1" destination="$2"
   local scp_alias remote_path local_path direction
@@ -1051,6 +1165,17 @@ cmd_scp() {
     die "One of source or destination must be a remote path in alias:path format."
   fi
 
+  # Finish building the remote path before validating it: it goes into a shell
+  # command run as root on the instance, and an upload into a directory takes
+  # the local file's name, which must pass the same check.
+  case "$remote_path" in
+    "~")   remote_path="/home/ubuntu" ;;
+    "~/"*) remote_path="/home/ubuntu/${remote_path#"~/"}" ;;
+  esac
+  if [[ "$direction" == "upload" ]]; then
+    [[ -f "$local_path" ]] || die "Local file '$local_path' not found."
+    [[ "$remote_path" == */ ]] && remote_path="${remote_path}$(basename "$local_path")"
+  fi
   validate_remote_path "$remote_path"
 
   local instance_id
@@ -1059,32 +1184,35 @@ cmd_scp() {
 
   ensure_sso_login
 
-  local tmp_name tmp_s3 command_id
-  tmp_name="ssm-tmp-$(date +%s)-$RANDOM"
-  tmp_s3="s3://$S3_BUCKET/$tmp_name"
+  # 128 random bits: the bucket is shared with every instance role that ships
+  # files, so a staged copy's name must not be guessable. The checksum, taken
+  # where the file starts and checked where it lands, catches one altered in
+  # S3 anyway.
+  local tmp_s3 command_id sha
+  tmp_s3="s3://$S3_BUCKET/ssm-tmp-$(_random_hex 16)"
+  trap _scp_cleanup EXIT
 
   if [[ "$direction" == "upload" ]]; then
-    [[ -f "$local_path" ]] || die "Local file '$local_path' not found."
-    # Append the basename when uploading into a directory path.
-    [[ "$remote_path" == */ ]] && remote_path="${remote_path}$(basename "$local_path")"
+    sha=$(_sha256 "$local_path")
 
     say "[📤] Uploading local file to S3..."
+    SCP_STAGED="$tmp_s3"
     aws s3 cp "$local_path" "$tmp_s3" "${AWS_ARGS[@]}" \
       || die "Could not stage '$local_path' in s3://$S3_BUCKET (see the AWS error above)."
 
+    # Lands beside the destination and is renamed over it only once the
+    # checksum matches, so an altered copy never reaches the destination.
+    local part="$remote_path.ssm-connect-$(_random_hex 4)"
     say "[📦] Triggering SSM command to copy from S3 to instance..."
-    command_id=$(aws ssm send-command "${AWS_ARGS[@]}" \
-      --instance-ids "$instance_id" \
-      --document-name "AWS-RunShellScript" \
-      --comment "ssm-connect scp upload" \
-      --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$tmp_s3' '$remote_path' --profile=ssm --only-show-errors\",\"sudo -u ubuntu aws s3 rm '$tmp_s3' --profile=ssm --only-show-errors\"],executionTimeout=[\"$SSM_EXECUTION_TIMEOUT\"]" \
-      --query "Command.CommandId" --output text) \
-      || die "Could not start the SSM command on $instance_id (see the AWS error above).
-    The instance must be online and registered with Systems Manager."
-    [[ -n "$command_id" && "$command_id" != "None" ]] \
-      || die "Systems Manager returned no command id for $instance_id."
+    command_id=$(_scp_send_command "$instance_id" "ssm-connect scp upload" \
+      "set -e" \
+      "if [ -d '$remote_path' ]; then echo '$remote_path is a directory: end the destination with / to copy into it' >&2; exit 1; fi" \
+      "sudo -u ubuntu aws s3 cp '$tmp_s3' '$part' --profile=ssm --only-show-errors" \
+      "if ! echo '$sha  $part' | sha256sum -c --status; then rm -f '$part'; echo 'Checksum mismatch: the staged copy changed in S3, so $remote_path was not written.' >&2; exit 1; fi" \
+      "sudo -u ubuntu mv -f '$part' '$remote_path'")
 
     wait_for_ssm_command "$command_id" "$instance_id"
+    _scp_cleanup
     say "[✅] Upload complete."
   else
     # Append the remote basename when downloading into a directory.
@@ -1093,30 +1221,27 @@ cmd_scp() {
     fi
 
     say "[📦] Triggering SSM command to upload from instance to S3..."
-    command_id=$(aws ssm send-command "${AWS_ARGS[@]}" \
-      --instance-ids "$instance_id" \
-      --document-name "AWS-RunShellScript" \
-      --comment "ssm-connect scp download" \
-      --parameters "commands=[\"sudo -u ubuntu aws s3 cp '$remote_path' '$tmp_s3' --profile=ssm --only-show-errors\"],executionTimeout=[\"$SSM_EXECUTION_TIMEOUT\"]" \
-      --query "Command.CommandId" --output text) \
-      || die "Could not start the SSM command on $instance_id (see the AWS error above).
-    The instance must be online and registered with Systems Manager."
-    [[ -n "$command_id" && "$command_id" != "None" ]] \
-      || die "Systems Manager returned no command id for $instance_id."
+    SCP_STAGED="$tmp_s3"
+    command_id=$(_scp_send_command "$instance_id" "ssm-connect scp download" \
+      "set -e" \
+      "sudo -u ubuntu aws s3 cp '$remote_path' '$tmp_s3' --profile=ssm --only-show-errors" \
+      "sha256sum '$remote_path'")
 
     wait_for_ssm_command "$command_id" "$instance_id"
+    sha=$(_ssm_invocation_field "$command_id" "$instance_id" 'CommandPlugins[0].Output' \
+      | grep -oE '[0-9a-f]{64}' | head -n1) || true
+    [[ -n "$sha" ]] || die "The instance didn't report the file's checksum, so the download can't be verified."
 
     say "[📥] Downloading file from S3..."
     aws s3 cp "$tmp_s3" "$local_path" "${AWS_ARGS[@]}" \
-      || die "The instance staged the file, but downloading it from $tmp_s3 failed
-    (see the AWS error above). The staged copy is still there."
+      || die "The instance staged the file, but downloading it from $tmp_s3 failed (see the AWS error above)."
+    if [[ "$(_sha256 "$local_path")" != "$sha" ]]; then
+      rm -f "$local_path"
+      die "Checksum mismatch: the staged copy changed in S3. Removed '$local_path'."
+    fi
 
-    # A failed cleanup leaves a stray object but the transfer itself worked, so
-    # say so and carry on rather than reporting the whole download as failed.
     say "[🧹] Cleaning up S3..."
-    aws s3 rm "$tmp_s3" "${AWS_ARGS[@]}" >/dev/null \
-      || warn "Could not remove the staged copy $tmp_s3; delete it manually."
-
+    _scp_cleanup
     say "[✅] Download complete."
   fi
 

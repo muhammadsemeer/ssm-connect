@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly SCRIPT_URL="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/refs/heads/master/ssm-connect.sh"
-readonly REMOTE_VERSION_URL="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master/version"
-readonly COMPLETION_URL="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master/completions/ssm-connect.bash"
-readonly COMPLETION_ZSH_URL="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master/completions/ssm-connect.zsh"
+readonly REPO_RAW_ROOT="https://raw.githubusercontent.com/muhammadsemeer/ssm-connect"
+readonly REMOTE_VERSION_URL="$REPO_RAW_ROOT/master/version"
 
 # === Output helpers ===
 say()  { printf '%s\n' "$*"; }
@@ -23,7 +21,10 @@ case "$OS" in
   Darwin) IS_MAC=true ;;
   Linux)
     IS_LINUX=true
-    grep -qi 'arch' /etc/os-release && IS_ARCH=true
+    # Arch or a derivative (Manjaro, EndeavourOS, …), by os-release's ID/ID_LIKE.
+    if ( . /etc/os-release 2>/dev/null && [[ "${ID:-}" == arch || " ${ID_LIKE:-} " == *" arch "* ]] ); then
+      IS_ARCH=true
+    fi
     ;;
   *) die "Unsupported OS: $OS" ;;
 esac
@@ -34,7 +35,15 @@ fi
 
 # === Sudo user's context ===
 DEFAULT_USER=${SUDO_USER:-$(whoami)}
-HOME_DIR=$(eval echo "~$DEFAULT_USER")
+home_of() {
+  if command -v getent &>/dev/null; then
+    getent passwd "$1" | cut -d: -f6
+  elif command -v dscl &>/dev/null; then
+    dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk '{print $2}'
+  fi
+}
+HOME_DIR=$(home_of "$DEFAULT_USER")
+HOME_DIR=${HOME_DIR:-$HOME}
 ALIAS_DIR="$HOME_DIR/.ssm-connect"
 ALIAS_FILE="$ALIAS_DIR/aliases"
 VERSION_FILE="$ALIAS_DIR/version"
@@ -44,6 +53,21 @@ if $IS_MAC && [[ "$ARCH" == "arm64" ]]; then
   SCRIPT_PATH="/opt/homebrew/bin/ssm-connect"
 else
   SCRIPT_PATH="/usr/local/bin/ssm-connect"
+fi
+
+# Downloads go in a directory only this run can write to. On Linux this runs as
+# root, and a fixed /tmp path would let another local user swap the files run
+# or installed from it.
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+# === Pick the release to install ===
+# The latest tagged release, not whatever is on master. Falls back to master
+# only while a just-bumped tag is still being pushed.
+LATEST=$(curl -fsSL "$REMOTE_VERSION_URL" 2>/dev/null | tr -d '[:space:]') || LATEST=""
+RELEASE_RAW="$REPO_RAW_ROOT/master"
+if [[ -n "$LATEST" ]] && curl -fsIL "$REPO_RAW_ROOT/v$LATEST/ssm-connect.sh" >/dev/null 2>&1; then
+  RELEASE_RAW="$REPO_RAW_ROOT/v$LATEST"
 fi
 
 # version_lt A B — true if dotted version A is older than B.
@@ -106,8 +130,10 @@ if $IS_LINUX; then
   say "[📦] Checking required packages on Linux..."
   if $IS_ARCH; then
     install_if_missing_pacman curl jq fzf unzip git base-devel
-  else
+  elif command -v apt-get &>/dev/null; then
     install_if_missing_apt curl jq fzf unzip
+  else
+    warn "No apt-get or pacman here: install curl, jq, fzf and unzip with your package manager."
   fi
 elif $IS_MAC; then
   say "[📦] Checking required packages on macOS..."
@@ -121,14 +147,14 @@ if command -v aws &>/dev/null; then
 else
   say "[🌐] Installing AWS CLI..."
   if $IS_LINUX; then
-    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "/tmp/awscliv2.zip"
-    unzip -q -o /tmp/awscliv2.zip -d /tmp
-    /tmp/aws/install
-    rm -rf /tmp/aws /tmp/awscliv2.zip
+    AWSCLI_ARCH="x86_64"
+    [[ "$ARCH" == "aarch64" ]] && AWSCLI_ARCH="aarch64"
+    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$AWSCLI_ARCH.zip" -o "$TMP_DIR/awscliv2.zip"
+    unzip -q -o "$TMP_DIR/awscliv2.zip" -d "$TMP_DIR"
+    "$TMP_DIR/aws/install"
   elif $IS_MAC; then
-    curl -fsSL "https://awscli.amazonaws.com/AWSCLIV2.pkg" -o "/tmp/AWSCLIV2.pkg"
-    sudo installer -pkg /tmp/AWSCLIV2.pkg -target /
-    rm /tmp/AWSCLIV2.pkg
+    curl -fsSL "https://awscli.amazonaws.com/AWSCLIV2.pkg" -o "$TMP_DIR/AWSCLIV2.pkg"
+    sudo installer -pkg "$TMP_DIR/AWSCLIV2.pkg" -target /
   fi
 fi
 
@@ -136,6 +162,8 @@ fi
 # From 28 May 2027 AWS refuses sessions from plugins older than this: they
 # don't SigV4-sign ssmmessages:OpenDataChannel. An older install is upgraded.
 readonly MIN_PLUGIN_VERSION="1.2.764.0"
+readonly PLUGIN_BASE="https://s3.amazonaws.com/session-manager-downloads/plugin/latest"
+readonly PLUGIN_DOCS_URL="https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
 PLUGIN_VERSION=""
 if command -v session-manager-plugin &>/dev/null; then
   PLUGIN_VERSION=$(session-manager-plugin --version 2>/dev/null || true)
@@ -149,6 +177,10 @@ else
   else
     say "[📦] Installing Session Manager Plugin..."
   fi
+  if $IS_LINUX; then
+    DEB_DIR="ubuntu_64bit"; RPM_DIR="linux_64bit"
+    [[ "$ARCH" == "aarch64" ]] && { DEB_DIR="ubuntu_arm64"; RPM_DIR="linux_arm64"; }
+  fi
   if $IS_LINUX && $IS_ARCH; then
     say "[📦] Installing Session Manager Plugin from AUR..."
     BUILD_DIR="$HOME_DIR/.cache/aur/aws-session-manager-plugin"
@@ -158,42 +190,51 @@ else
     say "[⚙️] Building package as $DEFAULT_USER..."
     sudo -u "$DEFAULT_USER" bash -c "cd '$BUILD_DIR' && makepkg -si --noconfirm"
     rm -rf "$BUILD_DIR"
+  elif $IS_LINUX && command -v dpkg &>/dev/null; then
+    curl -fsSL "$PLUGIN_BASE/$DEB_DIR/session-manager-plugin.deb" -o "$TMP_DIR/session-manager-plugin.deb"
+    dpkg -i "$TMP_DIR/session-manager-plugin.deb"
+  elif $IS_LINUX && command -v rpm &>/dev/null; then
+    curl -fsSL "$PLUGIN_BASE/$RPM_DIR/session-manager-plugin.rpm" -o "$TMP_DIR/session-manager-plugin.rpm"
+    rpm -U --replacepkgs "$TMP_DIR/session-manager-plugin.rpm"
   elif $IS_LINUX; then
-    curl -fsSL "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" \
-      -o /tmp/session-manager-plugin.deb
-    dpkg -i /tmp/session-manager-plugin.deb
-    rm /tmp/session-manager-plugin.deb
+    warn "No dpkg or rpm here: install the Session Manager Plugin by hand: $PLUGIN_DOCS_URL"
   elif $IS_MAC; then
     if [[ "$ARCH" == "arm64" ]]; then
-      PLUGIN_URL="https://s3.amazonaws.com/session-manager-downloads/plugin/latest/mac_arm64/session-manager-plugin.pkg"
+      PLUGIN_URL="$PLUGIN_BASE/mac_arm64/session-manager-plugin.pkg"
     else
-      PLUGIN_URL="https://s3.amazonaws.com/session-manager-downloads/plugin/latest/mac/session-manager-plugin.pkg"
+      PLUGIN_URL="$PLUGIN_BASE/mac/session-manager-plugin.pkg"
     fi
     say "[⬇️] Downloading plugin from: $PLUGIN_URL"
-    TMP_PKG=$(mktemp /tmp/session-manager-plugin.XXXXXX.pkg)
-    curl -fsSL "$PLUGIN_URL" -o "$TMP_PKG"
+    curl -fsSL "$PLUGIN_URL" -o "$TMP_DIR/session-manager-plugin.pkg"
     say "[⚙️] Installing plugin..."
-    sudo installer -pkg "$TMP_PKG" -target /
+    sudo installer -pkg "$TMP_DIR/session-manager-plugin.pkg" -target /
     say "[🔗] Linking binary..."
     sudo ln -sf /usr/local/sessionmanagerplugin/bin/session-manager-plugin /usr/local/bin/session-manager-plugin
-    rm -f "$TMP_PKG"
   fi
 
   # The AUR package can lag AWS's release, so confirm what actually landed.
   PLUGIN_VERSION=$(session-manager-plugin --version 2>/dev/null || true)
   if [[ -z "$PLUGIN_VERSION" ]] || version_lt "$PLUGIN_VERSION" "$MIN_PLUGIN_VERSION"; then
     warn "Session Manager Plugin is ${PLUGIN_VERSION:-not on PATH}; AWS requires $MIN_PLUGIN_VERSION or later from 28 May 2027."
-    warn "Install it by hand: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
+    warn "Install it by hand: $PLUGIN_DOCS_URL"
   else
     say "[✅] Session Manager Plugin $PLUGIN_VERSION installed."
   fi
 fi
 
 # === Install ssm-connect CLI ===
-say "[⬇️] Installing ssm-connect CLI to $SCRIPT_PATH"
+say "[⬇️] Installing ssm-connect ${LATEST:-(latest)} to $SCRIPT_PATH"
+curl -fsSL "$RELEASE_RAW/ssm-connect.sh" -o "$TMP_DIR/ssm-connect"
+[[ -s "$TMP_DIR/ssm-connect" ]] || die "Downloaded ssm-connect is empty."
 sudo mkdir -p "$(dirname "$SCRIPT_PATH")"
-sudo curl -fsSL "$SCRIPT_URL" -o "$SCRIPT_PATH"
-sudo chmod +x "$SCRIPT_PATH"
+sudo install -m 0755 "$TMP_DIR/ssm-connect" "$SCRIPT_PATH"
+
+# Before 2.9.0, --update on Apple Silicon wrote a second copy to /usr/local/bin
+# that never ran, because /opt/homebrew/bin comes first on PATH.
+if $IS_MAC && [[ "$ARCH" == "arm64" && -f /usr/local/bin/ssm-connect ]]; then
+  sudo rm -f /usr/local/bin/ssm-connect
+  say "[🧹] Removed the stale copy at /usr/local/bin/ssm-connect."
+fi
 
 # === Install bash completion ===
 say "[⌨️ ] Installing bash completion..."
@@ -213,7 +254,7 @@ fi
 
 if [[ -n "$COMPLETION_DIR" ]]; then
   mkdir -p "$COMPLETION_DIR"
-  if curl -fsSL "$COMPLETION_URL" -o "$COMPLETION_DIR/ssm-connect" 2>/dev/null; then
+  if curl -fsSL "$RELEASE_RAW/completions/ssm-connect.bash" -o "$COMPLETION_DIR/ssm-connect" 2>/dev/null; then
     say "[✅] Bash completion installed to $COMPLETION_DIR/ssm-connect"
     say "[ℹ️] Restart your shell or run: source $COMPLETION_DIR/ssm-connect"
     if $IS_MAC; then
@@ -242,7 +283,7 @@ fi
 
 if [[ -n "$ZSH_COMPLETION_DIR" ]]; then
   mkdir -p "$ZSH_COMPLETION_DIR"
-  if curl -fsSL "$COMPLETION_ZSH_URL" -o "$ZSH_COMPLETION_DIR/_ssm-connect" 2>/dev/null; then
+  if curl -fsSL "$RELEASE_RAW/completions/ssm-connect.zsh" -o "$ZSH_COMPLETION_DIR/_ssm-connect" 2>/dev/null; then
     say "[✅] Zsh completion installed to $ZSH_COMPLETION_DIR/_ssm-connect"
     if $IS_MAC; then
       say "[ℹ️] zsh: ensure ~/.zshrc has Homebrew's site-functions on fpath before compinit:"
@@ -263,13 +304,14 @@ touch "$ALIAS_FILE"
 chmod 700 "$ALIAS_DIR"
 chmod 600 "$ALIAS_FILE"
 
-curl -fsSL "$REMOTE_VERSION_URL" -o "$VERSION_FILE" || echo "0.0.0" > "$VERSION_FILE"
+printf '%s\n' "${LATEST:-0.0.0}" > "$VERSION_FILE"
 chmod 644 "$VERSION_FILE"
 
 # === Set ownership on Linux ===
+# "user:" is the user's own login group, whatever it is named.
 if $IS_LINUX && id "$DEFAULT_USER" &>/dev/null; then
   say "[🔧] Adjusting ownership..."
-  chown -R "$DEFAULT_USER:$DEFAULT_USER" "$ALIAS_DIR"
+  chown -R "$DEFAULT_USER": "$ALIAS_DIR"
 fi
 
 say ""
