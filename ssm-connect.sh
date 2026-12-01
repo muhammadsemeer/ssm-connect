@@ -13,11 +13,17 @@ set -euo pipefail
 # Configuration
 # ============================================================================
 readonly AWS_PROFILE="ssm-session-manager"
-readonly AWS_REGION="ap-south-1"
-# Common flags appended to every aws invocation.
-readonly AWS_ARGS=(--region "$AWS_REGION" --profile "$AWS_PROFILE")
+# Common flags appended to every aws invocation. load_aws_region adds the
+# region once the profile exists.
+AWS_ARGS=(--profile "$AWS_PROFILE")
+AWS_REGION_IN_USE=""
 
 readonly CONFIG_DIR="$HOME/.ssm-connect"
+# Settings saved with --config, one key=value per line. Nothing about any one
+# AWS account is built in: the region comes from the AWS profile, and --scp
+# asks for its bucket the first time it runs.
+readonly SETTINGS_FILE="$CONFIG_DIR/config"
+readonly SETTING_KEYS=(region scp-bucket scp-user scp-aws-profile)
 readonly ALIAS_FILE="$CONFIG_DIR/aliases"
 readonly VERSION_FILE="$CONFIG_DIR/version"
 readonly CHANGELOG_PATH="$CONFIG_DIR/CHANGELOG.md"
@@ -28,7 +34,8 @@ readonly USAGE_FILE="$CACHE_DIR/usage"
 # act on the one that runs, the first on PATH.
 SCRIPT_PATH=$(command -v ssm-connect 2>/dev/null || true)
 readonly SCRIPT_PATH="${SCRIPT_PATH:-/usr/local/bin/ssm-connect}"
-readonly S3_BUCKET="ssm-scp"
+# --scp settings, filled in by load_scp_settings.
+SCP_BUCKET="" SCP_USER="" SCP_HOME="" SCP_AWS_PROFILE=""
 # How long to wait (seconds) for the SSM agent to pick up a command before
 # giving up. Only the Pending phase is bounded — once the command is running,
 # we wait as long as it takes, since a large transfer legitimately can.
@@ -680,7 +687,10 @@ remove_legacy_profile() {
 
 # Launch the interactive AWS SSO wizard for our profile.
 run_sso_setup() {
-  say "[⚠️ ] When prompted for a role, choose: ssm-access-<your-name>"
+  say "[ℹ️] When the wizard asks:"
+  say "       role:           pick the one that gives you Session Manager access"
+  say "       default region: the region your instances are in"
+  say "       output format:  json"
   aws configure sso --profile "$AWS_PROFILE"
 }
 
@@ -714,6 +724,7 @@ ensure_sso_login() {
     say "[INFO] AWS profile '$AWS_PROFILE' not found. Starting SSO setup..."
     run_sso_setup
   fi
+  load_aws_region
 
   if ! aws sts get-caller-identity "${AWS_ARGS[@]}" >/dev/null 2>&1; then
     say "[🔐] SSO session expired or not signed in. Launching 'aws sso login'..."
@@ -726,8 +737,9 @@ ensure_sso_login() {
 # output. Prints nothing if the invocation isn't registered yet, and fails with
 # the AWS error on stderr if the call itself fails.
 #
-# Not get-command-invocation: the ssm-access-* roles aren't granted
-# ssm:GetCommandInvocation, and a denied status call reads as "never finished".
+# Not get-command-invocation: least-privilege Session Manager roles often
+# aren't granted ssm:GetCommandInvocation, and a denied status call reads as
+# "never finished".
 _ssm_invocation_field() {
   local command_id="$1" instance_id="$2" field="$3" value
   value=$(aws ssm list-command-invocations "${AWS_ARGS[@]}" \
@@ -766,22 +778,28 @@ report_ssm_failure() {
   else
     say "[ℹ️] The instance captured no output. Inspect the invocation directly:"
     say "       aws ssm list-command-invocations --command-id $command_id --details \\"
-    say "         --instance-id $instance_id --region $AWS_REGION --profile $AWS_PROFILE"
+    say "         --instance-id $instance_id --region $AWS_REGION_IN_USE --profile $AWS_PROFILE"
   fi
 
   # One targeted hint, chosen by what the instance actually reported.
   case "$output" in
-    *"command not found"*|*"aws: not found"*)
-      say "[💡] The AWS CLI isn't on PATH for user 'ubuntu' on the instance." ;;
+    *"command not found"*|*"aws: not found"*|*"unknown user"*)
+      say "[💡] The AWS CLI must be installed on the instance, for user '$SCP_USER'."
+      say "     Pick another user with: ssm-connect --config scp-user <user>" ;;
     *AccessDenied*|*"Access Denied"*|*Forbidden*)
-      say "[💡] The instance's IAM role needs read/write access to the '$S3_BUCKET' bucket."
+      say "[💡] The instance's IAM role needs read/write access to the '$SCP_BUCKET' bucket."
       say "     Credentials don't need configuring on the instance; the role is used." ;;
     *"could not be found"*|*"Unable to locate credentials"*)
-      say "[💡] The instance has no usable 'ssm' AWS profile, and no role to fall back on." ;;
+      if [[ -n "$SCP_AWS_PROFILE" ]]; then
+        say "[💡] User '$SCP_USER' on the instance has no '$SCP_AWS_PROFILE' AWS profile."
+        say "     To use the instance's IAM role instead: ssm-connect --config scp-aws-profile ''"
+      else
+        say "[💡] The instance has no IAM role (instance profile) to reach the bucket with."
+      fi ;;
     *NoSuchBucket*)
-      say "[💡] Bucket '$S3_BUCKET' doesn't exist in $AWS_REGION." ;;
+      say "[💡] Bucket '$SCP_BUCKET' doesn't exist. Change it with: ssm-connect --config scp-bucket <bucket>" ;;
     *"Permission denied"*)
-      say "[💡] User 'ubuntu' can't read or write that path on the instance." ;;
+      say "[💡] User '$SCP_USER' can't read or write that path on the instance." ;;
     *"No such file or directory"*|*"does not exist"*)
       say "[💡] That path doesn't exist on the instance." ;;
   esac
@@ -817,7 +835,7 @@ wait_for_ssm_command() {
       warn "Command is still ${status:-unregistered} after ${SSM_PENDING_TIMEOUT}s on $instance_id"
       say "[💡] The SSM agent on the instance hasn't picked the command up. It's usually"
       say "     stopped, or the instance has dropped out of Systems Manager. Check with:"
-      say "       aws ssm describe-instance-information --region $AWS_REGION \\"
+      say "       aws ssm describe-instance-information --region $AWS_REGION_IN_USE \\"
       say "         --profile $AWS_PROFILE --filters Key=InstanceIds,Values=$instance_id"
       say "[ℹ️] Raise the wait with: SSM_PENDING_TIMEOUT=1800 ssm-connect --scp ..."
       exit 1
@@ -953,6 +971,9 @@ Usage:
                                      Download: ssm-connect --scp alias:/remote/file.txt local/
   ssm-connect --configure-sso        Set up, or re-run, AWS SSO for profile
                                      '$AWS_PROFILE' (fix a wrong role/region)
+  ssm-connect --config [<key> [<value>]]
+                                     Show settings, or set one ('' clears it).
+                                     Keys: ${SETTING_KEYS[*]}
   ssm-connect --check-update         Check for updates
   ssm-connect --update               Update to the latest version
   ssm-connect --update-plugin        Install AWS's latest session-manager-plugin
@@ -1074,7 +1095,8 @@ cmd_info() {
 
   say "[ℹ️] ssm-connect $(_read_local_version)"
   printf "$row"     "AWS profile"     "$AWS_PROFILE"
-  printf "$row"     "AWS region"      "$AWS_REGION"
+  _setting_lookup region
+  printf "$row"     "AWS region"      "${SETTING_VALUE:-not set} ${C_DIM}($SETTING_FROM)${C_RESET}"
   if [[ -z "$session$start_url" ]]; then
     printf "$row"   "SSO"             "not configured (run: ssm-connect --configure-sso)"
   else
@@ -1084,13 +1106,170 @@ cmd_info() {
     printf "$row"   "SSO account"     "$(_aws_config_get "$profile" sso_account_id)"
     printf "$row"   "SSO role"        "$(_aws_config_get "$profile" sso_role_name)"
   fi
-  printf "$row"     "SCP bucket"      "$S3_BUCKET"
+  _setting_lookup scp-bucket
+  printf "$row"     "SCP bucket"      "${SETTING_VALUE:-not set} ${C_DIM}($SETTING_FROM)${C_RESET}"
+  _setting_lookup scp-user
+  printf "$row"     "SCP user"        "$SETTING_VALUE ${C_DIM}($SETTING_FROM)${C_RESET}"
+  _setting_lookup scp-aws-profile
+  printf "$row"     "SCP AWS profile" "${SETTING_VALUE:-none (uses the instance IAM role)} ${C_DIM}($SETTING_FROM)${C_RESET}"
   printf "$env_row" "SCP pickup wait" "$(_fmt_seconds "$SSM_PENDING_TIMEOUT")" \
     "${C_DIM}set with SSM_PENDING_TIMEOUT${C_RESET}"
   printf "$env_row" "SCP run limit"   "$(_fmt_seconds "$SSM_EXECUTION_TIMEOUT")" \
     "${C_DIM}set with SSM_EXECUTION_TIMEOUT${C_RESET}"
+  printf "$row"     "Settings file"   "$SETTINGS_FILE"
   printf "$row"     "Alias file"      "$ALIAS_FILE"
   printf "$row"     "Install path"    "$SCRIPT_PATH"
+}
+
+# ----------------------------------------------------------------------------
+# Settings (--config)
+# ----------------------------------------------------------------------------
+# Each setting can also come from an environment variable, which wins over
+# what --config saved.
+_setting_env() {
+  case "$1" in
+    region)          printf '%s\n' SSM_CONNECT_REGION ;;
+    scp-bucket)      printf '%s\n' SSM_CONNECT_SCP_BUCKET ;;
+    scp-user)        printf '%s\n' SSM_CONNECT_SCP_USER ;;
+    scp-aws-profile) printf '%s\n' SSM_CONNECT_SCP_AWS_PROFILE ;;
+  esac
+}
+
+# What a setting means, for --config.
+_setting_help() {
+  case "$1" in
+    region)          printf '%s\n' "AWS region of your instances (default: the AWS profile's region)" ;;
+    scp-bucket)      printf '%s\n' "S3 bucket --scp stages files in (asked for on first use)" ;;
+    scp-user)        printf '%s\n' "user on the instance that runs the copy and owns the files; ~ is its home" ;;
+    scp-aws-profile) printf '%s\n' "AWS profile that user's CLI uses for the bucket (default: the instance's IAM role)" ;;
+  esac
+}
+
+# _setting_valid key value — values go into AWS CLI arguments and into shell
+# commands run as root on instances, so only plain names are accepted.
+_setting_valid() {
+  case "$1" in
+    region)          [[ "$2" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]+$ ]] ;;
+    scp-bucket)      [[ "$2" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] ;;
+    scp-user)        [[ "$2" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ;;
+    scp-aws-profile) [[ "$2" =~ ^[A-Za-z0-9_.-]{1,64}$ ]] ;;
+    *)               return 1 ;;
+  esac
+}
+
+# The value --config saved for a key, or nothing. The last line for a key wins.
+_setting_get() {
+  [[ -f "$SETTINGS_FILE" ]] || return 0
+  awk -v k="$1" 'index($0, k "=") == 1 { v = substr($0, length(k) + 2) } END { if (v != "") print v }' \
+    "$SETTINGS_FILE"
+}
+
+# _setting_set key value — save a setting, or remove it when value is empty.
+_setting_set() {
+  local key="$1" value="$2" tmp
+  mkdir -p "$CONFIG_DIR"
+  tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX")
+  if [[ -f "$SETTINGS_FILE" ]]; then
+    grep -v "^$key=" "$SETTINGS_FILE" > "$tmp" || true
+  fi
+  if [[ -n "$value" ]]; then
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$SETTINGS_FILE"
+}
+
+# _setting_lookup key — set SETTING_VALUE, and SETTING_FROM to where it came
+# from: its environment variable, then --config, then the default.
+SETTING_VALUE="" SETTING_FROM=""
+_setting_lookup() {
+  local key="$1" env
+  env=$(_setting_env "$key")
+  SETTING_VALUE="${!env:-}" SETTING_FROM="\$$env"
+  if [[ -z "$SETTING_VALUE" ]]; then
+    SETTING_VALUE=$(_setting_get "$key") SETTING_FROM="--config"
+  fi
+  if [[ -z "$SETTING_VALUE" ]]; then
+    case "$key" in
+      region)
+        SETTING_VALUE=$(_aws_config_get "profile $AWS_PROFILE" region)
+        SETTING_FROM="AWS profile '$AWS_PROFILE'" ;;
+      scp-user)
+        SETTING_VALUE="ubuntu" SETTING_FROM="default" ;;
+    esac
+  fi
+  [[ -n "$SETTING_VALUE" ]] || SETTING_FROM="not set"
+}
+
+# _setting key — print a setting's value, refusing one that isn't valid.
+_setting() {
+  _setting_lookup "$1"
+  if [[ -n "$SETTING_VALUE" ]] && ! _setting_valid "$1" "$SETTING_VALUE"; then
+    die "Invalid $1 '$SETTING_VALUE' (from $SETTING_FROM). Fix it with: ssm-connect --config $1 <value>"
+  fi
+  printf '%s\n' "$SETTING_VALUE"
+}
+
+# Settle the region every aws call uses: --config region, else the AWS
+# profile's own region (the SSO wizard sets it), else AWS_REGION. Runs once
+# the profile exists.
+load_aws_region() {
+  local region
+  region=$(_setting region) || exit 1
+  region="${region:-${AWS_REGION:-${AWS_DEFAULT_REGION:-}}}"
+  [[ -n "$region" ]] || die "No AWS region set. Set the region your instances are in with:
+    ssm-connect --config region <region>     (e.g. us-east-1)"
+  AWS_REGION_IN_USE="$region"
+  AWS_ARGS=(--region "$region" --profile "$AWS_PROFILE")
+}
+
+# Fill in the --scp settings. The bucket has no default: ask for it once and
+# save it, or say how to set it when there's no one to ask.
+load_scp_settings() {
+  SCP_BUCKET=$(_setting scp-bucket) || exit 1
+  SCP_USER=$(_setting scp-user) || exit 1
+  SCP_AWS_PROFILE=$(_setting scp-aws-profile) || exit 1
+  if [[ "$SCP_USER" == root ]]; then SCP_HOME="/root"; else SCP_HOME="/home/$SCP_USER"; fi
+
+  [[ -n "$SCP_BUCKET" ]] && return 0
+  [[ -t 0 && -t 1 ]] \
+    || die "No S3 bucket set for --scp. Set one with: ssm-connect --config scp-bucket <bucket>"
+  say "[ℹ️] --scp copies files through an S3 bucket that you and your instances can both read and write."
+  read -r -p "[❓] Bucket name (ask whoever set up your AWS access): " SCP_BUCKET || SCP_BUCKET=""
+  _setting_valid scp-bucket "$SCP_BUCKET" || die "'$SCP_BUCKET' isn't a valid S3 bucket name."
+  _setting_set scp-bucket "$SCP_BUCKET"
+  say "[✅] Saved. Change it later with: ssm-connect --config scp-bucket <bucket>"
+}
+
+cmd_config() {
+  local key
+  case $# in
+    0)
+      for key in "${SETTING_KEYS[@]}"; do
+        _setting_lookup "$key"
+        printf '  %-16s %-24s %s\n' "$key" "${SETTING_VALUE:--}" "${C_DIM}($SETTING_FROM)${C_RESET}"
+        printf '  %-16s %s\n' "" "${C_DIM}$(_setting_help "$key")${C_RESET}"
+      done
+      say ""
+      say "Set one with: ssm-connect --config <key> <value>   (clear it with '')"
+      ;;
+    1)
+      [[ -n "$(_setting_env "$1")" ]] || die "Unknown setting '$1'. Settings: ${SETTING_KEYS[*]}"
+      _setting "$1"
+      ;;
+    2)
+      key="$1"
+      [[ -n "$(_setting_env "$key")" ]] || die "Unknown setting '$key'. Settings: ${SETTING_KEYS[*]}"
+      if [[ -n "$2" ]] && ! _setting_valid "$key" "$2"; then
+        die "'$2' isn't a valid $key."
+      fi
+      _setting_set "$key" "$2"
+      if [[ -n "$2" ]]; then say "[✅] $key = $2"; else say "[✅] Cleared $key."; fi
+      ;;
+    *)
+      die "Usage: ssm-connect --config [<key> [<value>]]"
+      ;;
+  esac
 }
 
 cmd_whats_new() {
@@ -1226,10 +1405,10 @@ cmd_configure_sso() {
   else
     say "[🆕] Setting up AWS profile '$AWS_PROFILE'."
   fi
-  say "[ℹ️] Use region '$AWS_REGION' and output format 'json'."
 
   run_sso_setup || die "SSO setup did not complete."
   _profile_exists || die "Profile '$AWS_PROFILE' is still not configured."
+  load_aws_region
 
   # Sign in if the wizard didn't leave a usable session behind, then report who
   # we actually are — that makes a wrong-role setup obvious here rather than as
@@ -1238,13 +1417,13 @@ cmd_configure_sso() {
   if ! ident=$(_caller_identity); then
     say "[🔐] Signing in..."
     aws sso login --profile "$AWS_PROFILE"
-    ident=$(_caller_identity) || die "Signed in, but profile '$AWS_PROFILE' can't call AWS. Re-run --configure-sso and pick the ssm-access-<your-name> role."
+    ident=$(_caller_identity) || die "Signed in, but profile '$AWS_PROFILE' can't call AWS. Re-run --configure-sso and pick the role that gives you Session Manager access."
   fi
 
   say "[✅] SSO configured for profile '$AWS_PROFILE'."
   say "     Account:  $(awk '{print $1}' <<<"$ident")"
   say "     Identity: $(awk '{print $2}' <<<"$ident")"
-  say "     Region:   $AWS_REGION"
+  say "     Region:   $AWS_REGION_IN_USE"
   say "[ℹ️] Run 'ssm-connect' to pick an instance, or 'ssm-connect <alias>' to connect directly."
 }
 
@@ -1293,11 +1472,12 @@ cmd_scp() {
   (( $# == 2 )) || {
     warn "Usage: ssm-connect --scp <source> <destination>"
     say  "         Use alias:path for remote, e.g.:"
-    say  "           Upload:   ssm-connect --scp local.txt myserver:/home/ubuntu/"
-    say  "           Download: ssm-connect --scp myserver:/home/ubuntu/file.txt ./"
+    say  "           Upload:   ssm-connect --scp local.txt myserver:~/"
+    say  "           Download: ssm-connect --scp myserver:~/file.txt ./"
     exit 1
   }
   require_tools aws jq
+  load_scp_settings
 
   local source="$1" destination="$2"
   local scp_alias remote_path local_path direction
@@ -1316,8 +1496,8 @@ cmd_scp() {
   # command run as root on the instance, and an upload into a directory takes
   # the local file's name, which must pass the same check.
   case "$remote_path" in
-    "~")   remote_path="/home/ubuntu" ;;
-    "~/"*) remote_path="/home/ubuntu/${remote_path#"~/"}" ;;
+    "~")   remote_path="$SCP_HOME" ;;
+    "~/"*) remote_path="$SCP_HOME/${remote_path#"~/"}" ;;
   esac
   if [[ "$direction" == "upload" ]]; then
     [[ -f "$local_path" ]] || die "Local file '$local_path' not found."
@@ -1336,8 +1516,14 @@ cmd_scp() {
   # where the file starts and checked where it lands, catches one altered in
   # S3 anyway.
   local tmp_s3 command_id sha
-  tmp_s3="s3://$S3_BUCKET/ssm-tmp-$(_random_hex 16)"
+  tmp_s3="s3://$SCP_BUCKET/ssm-tmp-$(_random_hex 16)"
   trap _scp_cleanup EXIT
+
+  # The copy runs on the instance as $SCP_USER, with the instance's IAM role
+  # unless scp-aws-profile names a profile. Both passed _setting_valid, so
+  # they're safe inside these single quotes.
+  local as_user="sudo -u '$SCP_USER'" profile_arg=""
+  [[ -n "$SCP_AWS_PROFILE" ]] && profile_arg=" --profile='$SCP_AWS_PROFILE'"
 
   if [[ "$direction" == "upload" ]]; then
     sha=$(_sha256 "$local_path")
@@ -1345,7 +1531,7 @@ cmd_scp() {
     say "[📤] Uploading local file to S3..."
     SCP_STAGED="$tmp_s3"
     aws s3 cp "$local_path" "$tmp_s3" "${AWS_ARGS[@]}" \
-      || die "Could not stage '$local_path' in s3://$S3_BUCKET (see the AWS error above)."
+      || die "Could not stage '$local_path' in s3://$SCP_BUCKET (see the AWS error above)."
 
     # Lands beside the destination and is renamed over it only once the
     # checksum matches, so an altered copy never reaches the destination.
@@ -1354,9 +1540,9 @@ cmd_scp() {
     command_id=$(_scp_send_command "$instance_id" "ssm-connect scp upload" \
       "set -e" \
       "if [ -d '$remote_path' ]; then echo '$remote_path is a directory: end the destination with / to copy into it' >&2; exit 1; fi" \
-      "sudo -u ubuntu aws s3 cp '$tmp_s3' '$part' --profile=ssm --only-show-errors" \
+      "$as_user aws s3 cp '$tmp_s3' '$part'$profile_arg --only-show-errors" \
       "if ! echo '$sha  $part' | sha256sum -c --status; then rm -f '$part'; echo 'Checksum mismatch: the staged copy changed in S3, so $remote_path was not written.' >&2; exit 1; fi" \
-      "sudo -u ubuntu mv -f '$part' '$remote_path'")
+      "$as_user mv -f '$part' '$remote_path'")
 
     wait_for_ssm_command "$command_id" "$instance_id"
     _scp_cleanup
@@ -1371,7 +1557,7 @@ cmd_scp() {
     SCP_STAGED="$tmp_s3"
     command_id=$(_scp_send_command "$instance_id" "ssm-connect scp download" \
       "set -e" \
-      "sudo -u ubuntu aws s3 cp '$remote_path' '$tmp_s3' --profile=ssm --only-show-errors" \
+      "$as_user aws s3 cp '$remote_path' '$tmp_s3'$profile_arg --only-show-errors" \
       "sha256sum '$remote_path'")
 
     wait_for_ssm_command "$command_id" "$instance_id"
@@ -1533,6 +1719,7 @@ main() {
     --info)                    cmd_info ;;
     --whats-new)               cmd_whats_new ;;
     --configure-sso)           shift; cmd_configure_sso "$@" ;;
+    --config)                  shift; cmd_config "$@" ;;
     --check-update)            cmd_check_update ;;
     --install-bash-completion) cmd_install_completion ;;
     --install-zsh-completion)  install_zsh_completion ;;

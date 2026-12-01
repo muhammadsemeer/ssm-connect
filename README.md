@@ -2,7 +2,7 @@
 
 A lightweight CLI wrapper around AWS Systems Manager for connecting to EC2 instances, managing aliases, and copying files — without opening SSH ports.
 
-> Version **2.0.0** introduces SSO-based AWS authentication and `scp`-compatible file transfer syntax. See [Migrating from 1.x](#migrating-from-1x) if upgrading.
+> Version **3.0.0** has no AWS account's settings built in: the region comes from your AWS profile, and `--scp` asks for its S3 bucket the first time. See [Upgrading to 3.0.0](#upgrading-to-300) if you used an earlier version.
 
 ---
 
@@ -32,19 +32,22 @@ On the first run, `ssm-connect` auto-launches the AWS SSO setup flow:
 ```bash
 ssm-connect
 [INFO] AWS profile 'ssm-session-manager' not found. Starting SSO setup...
-[⚠️ ] When prompted for a role, choose: ssm-session-<your-name>
+[ℹ️] When the wizard asks:
+       role:           pick the one that gives you Session Manager access
+       default region: the region your instances are in
+       output format:  json
 
-SSO session name (Recommended): ssm
+SSO session name (Recommended): my-sso
 SSO start URL [None]: https://<your-org>.awsapps.com/start
-SSO region [None]: ap-south-1
+SSO region [None]: <your IAM Identity Center region>
 SSO registration scopes [sso:account:access]: [Press ENTER]
 ...
 ```
 
 You'll be redirected to your browser to authenticate. After authentication:
 
-- **When prompted for a role**, choose the permission set matching **`ssm-session-<your-name>`** — this is the role that has SSM/Session-Manager access.
-- **Default region**: `ap-south-1`
+- **When prompted for a role**, choose the permission set that gives you Session Manager access (see [AWS setup](#aws-setup)).
+- **Default region**: the region your instances are in. ssm-connect uses it for every AWS call; `ssm-connect --config region <region>` overrides it.
 - **Output format**: `json`
 - **Profile name**: leave as default (will be `ssm-session-manager`)
 
@@ -62,8 +65,8 @@ ssm-connect --configure-sso
 ...
 [✅] SSO configured for profile 'ssm-session-manager'.
      Account:  111122223333
-     Identity: arn:aws:sts::111122223333:assumed-role/ssm-access-semeer/semeer
-     Region:   ap-south-1
+     Identity: arn:aws:sts::111122223333:assumed-role/SessionManagerAccess/jane
+     Region:   us-east-1
 ```
 
 ### Subsequent runs
@@ -71,7 +74,7 @@ ssm-connect --configure-sso
 Every command checks your SSO session. If it's expired, `ssm-connect` automatically runs `aws sso login` for you — no manual re-auth needed.
 
 ```bash
-ssm-connect addons
+ssm-connect webserver
 [🔐] SSO session expired or not signed in. Launching 'aws sso login'...
 # browser opens, you sign in, then the command proceeds
 ```
@@ -102,7 +105,7 @@ Aliases are stored in `~/.ssm-connect/aliases`.
 
 ## Alias groups
 
-Group related instances under a shared name (e.g. `api`, `tiles`, `workers`) so you can pick from the group without remembering individual aliases.
+Group related instances under a shared name (e.g. `api`, `web`, `workers`) so you can pick from the group without remembering individual aliases.
 
 ```bash
 # attach an existing alias to a group (no need to re-enter the instance id)
@@ -125,7 +128,7 @@ ssm-connect
 
 **Direct connect by alias:**
 ```bash
-ssm-connect addons
+ssm-connect webserver
 ```
 
 **Pick from a group** — if the argument matches a group name (and isn't an alias), an fzf picker opens scoped to that group:
@@ -145,10 +148,10 @@ Version 2.0.0 replaces the old `--scp <alias> <src> <dest>` syntax with native `
 
 ```bash
 # explicit destination filename
-ssm-connect --scp ./config.yaml addons:/home/ubuntu/config.yaml
+ssm-connect --scp ./config.yaml webserver:/home/ubuntu/config.yaml
 
 # trailing slash preserves original filename
-ssm-connect --scp ./config.yaml addons:/home/ubuntu/
+ssm-connect --scp ./config.yaml webserver:/home/ubuntu/
 # → /home/ubuntu/config.yaml
 ```
 
@@ -156,23 +159,27 @@ ssm-connect --scp ./config.yaml addons:/home/ubuntu/
 
 ```bash
 # explicit destination filename
-ssm-connect --scp addons:/var/log/app.log ./app.log
+ssm-connect --scp webserver:/var/log/app.log ./app.log
 
 # directory / trailing slash preserves original filename
-ssm-connect --scp addons:/var/log/app.log ./
+ssm-connect --scp webserver:/var/log/app.log ./
 # → ./app.log
 ```
 
+`~/` in a remote path is the home of the user the copy runs as (`ubuntu` unless you set `scp-user`).
+
 ### How it works
 
-Transfers go through an S3 bucket (`ssm-scp`) as an intermediary:
+Transfers go through an S3 bucket you choose as an intermediary. The first `--scp` asks for its name and saves it; change it with `ssm-connect --config scp-bucket <bucket>`.
 
 1. **Upload**: local file → S3 → SSM command pulls it to the instance → S3 cleanup
 2. **Download**: SSM command pushes instance file → S3 → local download → S3 cleanup
 
+Each file is checksummed (SHA-256) where it starts and checked where it lands. Staged copies get random names and are removed when the transfer ends.
+
 Requirements on the instance:
-- AWS CLI installed (used as user `ubuntu`)
-- An AWS profile named `ssm` with access to the `ssm-scp` bucket, **or** an attached IAM role with equivalent permissions
+- AWS CLI installed, usable by the user the copy runs as (`scp-user`, default `ubuntu`)
+- An IAM role (instance profile) that can read and write the bucket. If that user's CLI should use a named AWS profile instead, set `scp-aws-profile`.
 
 ### Timeouts
 
@@ -182,9 +189,49 @@ Requirements on the instance:
 | `SSM_EXECUTION_TIMEOUT` | `172800` (48h, the AWS maximum) | Seconds the copy may run on the instance before SSM stops it |
 
 ```bash
-SSM_PENDING_TIMEOUT=1800 ssm-connect --scp ./big.tar.gz addons:/home/ubuntu/
+SSM_PENDING_TIMEOUT=1800 ssm-connect --scp ./big.tar.gz webserver:/home/ubuntu/
 ssm-connect --info   # show the values currently in effect
 ```
+
+---
+
+## Configuration
+
+ssm-connect has no AWS account's details built in. Settings are saved in `~/.ssm-connect/config`, and set with `--config`:
+
+```bash
+ssm-connect --config                          # show every setting and where its value comes from
+ssm-connect --config scp-bucket my-bucket     # set one
+ssm-connect --config scp-aws-profile ''       # clear one
+```
+
+| Key | Default | What it does | Environment override |
+|---|---|---|---|
+| `region` | the AWS profile's region | Region of your instances, used for every AWS call | `SSM_CONNECT_REGION` |
+| `scp-bucket` | none; `--scp` asks on first use | S3 bucket `--scp` stages files in | `SSM_CONNECT_SCP_BUCKET` |
+| `scp-user` | `ubuntu` | User on the instance that runs the copy and owns the files; `~` is its home | `SSM_CONNECT_SCP_USER` |
+| `scp-aws-profile` | none, so the instance's IAM role | AWS CLI profile that user uses to reach the bucket | `SSM_CONNECT_SCP_AWS_PROFILE` |
+
+An environment variable wins over the saved value. Values are checked before use, since they end up in commands that run on your instances.
+
+---
+
+## AWS setup
+
+What an administrator needs to set up once:
+
+**Instances**
+- The SSM Agent running and registered with Systems Manager (an instance role with the `AmazonSSMManagedInstanceCore` managed policy).
+- For `--scp`: the AWS CLI installed, and the instance role allowed `s3:GetObject` and `s3:PutObject` on the bucket's objects.
+
+**The role people sign in with** (an IAM Identity Center permission set)
+- `ssm:StartSession` on the instances and on the `SSM-SessionManagerRunShell` document.
+- `ssm:TerminateSession` and `ssm:ResumeSession` on their own sessions.
+- `ssmmessages:OpenDataChannel` on `arn:aws:ssm:*:*:session/*`. AWS requires this from **28 May 2027**.
+- For `--scp`: `ssm:SendCommand` on the instances and on the `AWS-RunShellScript` document, `ssm:ListCommandInvocations`, and `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the bucket's objects.
+
+**The `--scp` bucket**
+- Any private bucket both of the above can reach. Staged files are deleted after each transfer; a lifecycle rule that expires objects after a day cleans up any an interrupted transfer leaves behind.
 
 ---
 
@@ -268,6 +315,20 @@ Removes the CLI, the completion files, `~/.ssm-connect/`, the SSO profile block 
 
 ---
 
+## Upgrading to 3.0.0
+
+Earlier versions had one organisation's settings built in. If `--scp` worked for you before, set them once:
+
+```bash
+ssm-connect --config scp-bucket <the bucket you used>
+# Only if your instances' copy relied on an AWS profile (earlier versions always passed --profile=ssm):
+ssm-connect --config scp-aws-profile ssm
+```
+
+The region now comes from your AWS profile, which the SSO setup already filled in. If ssm-connect says no region is set, run `ssm-connect --config region <region>`.
+
+---
+
 ## Migrating from 1.x
 
 | 1.x | 2.0.0 |
@@ -291,12 +352,13 @@ aws configure set sso_role_name "<correct-role>" --profile ssm-session-manager
 ```
 
 **SSM command fails during scp**
-- Instance must have AWS CLI installed under user `ubuntu`
-- Instance must have access (via IAM role or a local `ssm` profile) to the `ssm-scp` S3 bucket
+- The instance needs the AWS CLI, usable by the copy's user (`ssm-connect --config scp-user <user>` to change it)
+- The instance's IAM role (or the profile set with `scp-aws-profile`) needs read and write access to the bucket
+- `ssm-connect --config` shows the values in use
 
 **More help**
 ```bash
 ssm-connect --help
 ```
 
-> ⚠️ Ensure you have the required IAM permissions for Systems Manager / Session Manager. See the [AWS docs](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started.html) for details. Avoid granting admin-level permission sets to the `ssm-session-*` role.
+> ⚠️ Ensure you have the required IAM permissions for Systems Manager / Session Manager. See the [AWS docs](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started.html) for details. Avoid granting an admin-level permission set to the role ssm-connect signs in with; [AWS setup](#aws-setup) lists what it needs.

@@ -24,6 +24,7 @@ options=(
   '--unset-group:Clear an alias group'
   '--scp:Copy files via SSM/S3'
   '--configure-sso:Set up or re-run AWS SSO for the ssm profile'
+  '--config:Show or change settings'
   '--check-update:Check for updates'
   '--update:Update to the latest version'
   '--update-plugin:Install the latest session-manager-plugin'
@@ -61,6 +62,19 @@ case ${words[2]} in
   --add-alias|-a)
     # -a <alias> <instance-id> [group] — complete the group as the 3rd argument.
     (( CURRENT == 5 )) && _describe -t groups 'group' groups
+    ;;
+  --config)
+    # --config <key> [<value>] — complete the key.
+    if (( CURRENT == 3 )); then
+      local -a keys
+      keys=(
+        'region:AWS region of your instances'
+        'scp-bucket:S3 bucket --scp stages files in'
+        'scp-user:User on the instance that runs the copy'
+        'scp-aws-profile:AWS profile that user uses for the bucket'
+      )
+      _describe -t keys 'setting' keys
+    fi
     ;;
   --scp)
     # alias:path remote target, or a local file/dir.

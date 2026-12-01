@@ -59,7 +59,7 @@
 
 ## [2.1.0] - 2026-05-06
 ### Added
-- Alias groups: optional third column in the aliases file lets you tag aliases with a group name (e.g. `api`, `tiles`)
+- Alias groups: optional third column in the aliases file lets you tag aliases with a group name (e.g. `api`, `web`)
 - `ssm-connect --add-alias` accepts an optional group: `ssm-connect -a <alias> <id> [group]`
 - `ssm-connect --set-group <alias> <group>` and `ssm-connect --unset-group <alias>` to manage the group of an existing alias without re-entering the instance id
 - `ssm-connect <group>` opens an fzf picker scoped to instances in that group when the argument isn't an alias
@@ -137,7 +137,7 @@
 - Bash and zsh completion for `--info`
 
 ### Fixed
-- `--scp` works again with the `ssm-access-*` roles. 2.6.1 read the command's status with `get-command-invocation`, which those roles aren't allowed to call, and ignored the error — so a transfer that had already succeeded on the instance looked like it never started. The wait ran out with `Command is still unregistered after 120s`, and a download never fetched the file. Status now comes from `list-command-invocations --details`, which the roles can call and which carries the same exit code and output for failure reports
+- `--scp` works again with roles that aren't allowed `ssm:GetCommandInvocation`. 2.6.1 read the command's status with `get-command-invocation`, which those roles can't call, and ignored the error — so a transfer that had already succeeded on the instance looked like it never started. The wait ran out with `Command is still unregistered after 120s`, and a download never fetched the file. Status now comes from `list-command-invocations --details`, which the roles can call and which carries the same exit code and output for failure reports
 - If the status check itself fails (e.g. an expired SSO session or a missing permission), `--scp` now stops with the AWS error instead of waiting on a status it can't read
 - A failed transfer's real error is no longer cut off. The instance-side `aws s3 cp`/`rm` now run with `--only-show-errors`: their progress lines filled the 2,500 characters of output SSM returns before the error was reached
 - Long `--scp` transfers are no longer killed after 1 hour. The SSM command now gets a 48-hour execution limit (the most `AWS-RunShellScript` allows) instead of the 1-hour default; override with `SSM_EXECUTION_TIMEOUT`
@@ -176,3 +176,17 @@
 - `--scp` uploading to an existing directory without a trailing `/` now says so, instead of leaving an oddly named file inside it. `~/` in a remote path means `/home/ubuntu/`, and a remote path may no longer start with `-`
 - `--update-plugin` and `install.sh` detect Arch from `/etc/os-release`'s `ID`/`ID_LIKE` instead of any mention of "arch" in that file. They install the `.rpm` on RPM-based distributions and the ARM builds on ARM Linux, instead of assuming a Debian x86 machine
 - `install.sh` installs the latest tagged release rather than whatever is on `master`. It finds the user's home with `getent`/`dscl` instead of `eval`, and sets ownership to the user's own login group instead of assuming a group with the same name
+
+## [3.0.0] - 2026-12-01
+### Note
+- **No AWS account's settings are built in any more.** If `--scp` worked for you before, set the bucket once: `ssm-connect --config scp-bucket <bucket>`. If your instances' copy relied on an AWS profile, also run `ssm-connect --config scp-aws-profile ssm`, since earlier versions always passed `--profile=ssm` on the instance. The region now comes from your AWS profile, which the SSO setup already filled in
+
+### Added
+- `ssm-connect --config` shows and changes settings, saved in `~/.ssm-connect/config`: `region`, `scp-bucket`, `scp-user` and `scp-aws-profile`. Each can also be set with an environment variable (`SSM_CONNECT_REGION`, `SSM_CONNECT_SCP_BUCKET`, …). Values are checked before use, since they end up in commands run as root on instances
+- `--scp` asks for its S3 bucket the first time it runs and saves it
+- README: an "AWS setup" section listing what instances, the sign-in role and the bucket need
+
+### Changed
+- The region comes from `--config region`, else the AWS profile's region, else `AWS_REGION`, instead of a fixed region
+- On the instance, the copy uses the instance's IAM role unless `scp-aws-profile` is set, instead of always passing `--profile=ssm`. It runs as `scp-user` (default `ubuntu`), and `~/` in a remote path is that user's home
+- The SSO setup explains which role, region and output format to pick, instead of naming one organisation's roles

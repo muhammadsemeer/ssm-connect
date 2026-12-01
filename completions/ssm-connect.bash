@@ -16,7 +16,7 @@ _ssm_connect() {
   local alias_file="${SSM_CONNECT_ALIAS_FILE:-$HOME/.ssm-connect/aliases}"
 
   local opts="--add-alias --remove-alias --list-aliases --set-group \
---unset-group --scp --configure-sso --check-update --update --update-plugin \
+--unset-group --scp --configure-sso --config --check-update --update --update-plugin \
 --install-bash-completion --install-zsh-completion --help --version \
 --uninstall --whats-new --info"
 
@@ -53,6 +53,13 @@ _ssm_connect() {
       # -a <alias> <instance-id> [group] — complete group on 4th arg
       if [[ $cword -eq 4 ]]; then
         COMPREPLY=( $(compgen -W "$(_ssm_groups)" -- "$cur") )
+      fi
+      return 0
+      ;;
+    --config)
+      # --config <key> [<value>] — complete the key
+      if [[ $cword -eq 2 ]]; then
+        COMPREPLY=( $(compgen -W "region scp-bucket scp-user scp-aws-profile" -- "$cur") )
       fi
       return 0
       ;;
