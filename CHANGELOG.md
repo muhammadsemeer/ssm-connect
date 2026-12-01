@@ -144,3 +144,14 @@
 
 ### Changed
 - The wait for the SSM agent to pick up an `--scp` command now defaults to 10 minutes (was 120s); override with `SSM_PENDING_TIMEOUT`
+
+## [2.8.0] - 2026-12-01
+### Note
+- **Action needed before 28 May 2027:** run `ssm-connect --update-plugin` (or check with `session-manager-plugin --version`) so your `session-manager-plugin` is 1.2.764.0 or later. From that date AWS refuses Session Manager sessions from older plugins, because they don't sign the `ssmmessages:OpenDataChannel` call that opens the session. `--scp` doesn't use the plugin and is unaffected
+
+### Added
+- `ssm-connect --update-plugin` installs AWS's latest `session-manager-plugin`: the `.pkg` on macOS, the AUR package on Arch, the `.deb` on other Linux. It asks for your sudo password, and warns if the result is still too old (the Arch AUR package can lag AWS's release)
+- Connecting with a plugin older than 1.2.764.0 now warns and offers to update it on the spot. Answer `n`, or let the update fail, and it still connects: until 28 May 2027 an older plugin works. From this version on, `--update` makes the same offer
+
+### Changed
+- `install.sh` now upgrades a `session-manager-plugin` older than 1.2.764.0 instead of skipping it because one is installed. It prints the plugin version it ends up with, and warns if that is still too old

@@ -202,9 +202,14 @@ ssm-connect --update
 
 # release notes for the installed version
 ssm-connect --whats-new
+
+# install AWS's latest session-manager-plugin (asks for sudo)
+ssm-connect --update-plugin
 ```
 
 The script also runs a background version check once per day and shows an update hint at the top of any command when a new release is available.
+
+**session-manager-plugin 1.2.764.0 or later is required from 28 May 2027.** AWS refuses sessions from older plugins after that date. If yours is older, connecting (and `--update`) warns and offers to update it on the spot, and `--update-plugin` does the same at any time. `--scp` doesn't use the plugin.
 
 ---
 

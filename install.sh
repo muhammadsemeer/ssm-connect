@@ -46,6 +46,21 @@ else
   SCRIPT_PATH="/usr/local/bin/ssm-connect"
 fi
 
+# version_lt A B — true if dotted version A is older than B.
+version_lt() {
+  local IFS=. i x y
+  local -a a b
+  read -ra a <<<"$1"
+  read -ra b <<<"$2"
+  for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+    x=${a[i]:-0}; x=${x//[^0-9]/}; x=$((10#${x:-0}))
+    y=${b[i]:-0}; y=${y//[^0-9]/}; y=$((10#${y:-0}))
+    (( x < y )) && return 0
+    (( x > y )) && return 1
+  done
+  return 1
+}
+
 # === Package install helpers ===
 install_if_missing_apt() {
   local pkg missing=()
@@ -118,10 +133,22 @@ else
 fi
 
 # === Install Session Manager Plugin ===
+# From 28 May 2027 AWS refuses sessions from plugins older than this: they
+# don't SigV4-sign ssmmessages:OpenDataChannel. An older install is upgraded.
+readonly MIN_PLUGIN_VERSION="1.2.764.0"
+PLUGIN_VERSION=""
 if command -v session-manager-plugin &>/dev/null; then
-  say "[✅] Session Manager Plugin already installed."
+  PLUGIN_VERSION=$(session-manager-plugin --version 2>/dev/null || true)
+fi
+
+if [[ -n "$PLUGIN_VERSION" ]] && ! version_lt "$PLUGIN_VERSION" "$MIN_PLUGIN_VERSION"; then
+  say "[✅] Session Manager Plugin $PLUGIN_VERSION already installed."
 else
-  say "[📦] Installing Session Manager Plugin..."
+  if [[ -n "$PLUGIN_VERSION" ]]; then
+    say "[⬆️] Session Manager Plugin $PLUGIN_VERSION is older than $MIN_PLUGIN_VERSION (required by AWS from 28 May 2027). Updating..."
+  else
+    say "[📦] Installing Session Manager Plugin..."
+  fi
   if $IS_LINUX && $IS_ARCH; then
     say "[📦] Installing Session Manager Plugin from AUR..."
     BUILD_DIR="$HOME_DIR/.cache/aur/aws-session-manager-plugin"
@@ -150,6 +177,15 @@ else
     say "[🔗] Linking binary..."
     sudo ln -sf /usr/local/sessionmanagerplugin/bin/session-manager-plugin /usr/local/bin/session-manager-plugin
     rm -f "$TMP_PKG"
+  fi
+
+  # The AUR package can lag AWS's release, so confirm what actually landed.
+  PLUGIN_VERSION=$(session-manager-plugin --version 2>/dev/null || true)
+  if [[ -z "$PLUGIN_VERSION" ]] || version_lt "$PLUGIN_VERSION" "$MIN_PLUGIN_VERSION"; then
+    warn "Session Manager Plugin is ${PLUGIN_VERSION:-not on PATH}; AWS requires $MIN_PLUGIN_VERSION or later from 28 May 2027."
+    warn "Install it by hand: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
+  else
+    say "[✅] Session Manager Plugin $PLUGIN_VERSION installed."
   fi
 fi
 

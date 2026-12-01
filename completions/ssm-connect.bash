@@ -16,7 +16,7 @@ _ssm_connect() {
   local alias_file="${SSM_CONNECT_ALIAS_FILE:-$HOME/.ssm-connect/aliases}"
 
   local opts="--add-alias --remove-alias --list-aliases --set-group \
---unset-group --scp --configure-sso --check-update --update \
+--unset-group --scp --configure-sso --check-update --update --update-plugin \
 --install-bash-completion --install-zsh-completion --help --version \
 --uninstall --whats-new --info"
 

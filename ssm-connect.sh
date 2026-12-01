@@ -32,6 +32,10 @@ readonly SSM_PENDING_TIMEOUT="${SSM_PENDING_TIMEOUT:-600}"
 # AWS-RunShellScript defaults to 3600, which cuts large transfers short;
 # 172800 (48h) is the most the document accepts.
 readonly SSM_EXECUTION_TIMEOUT="${SSM_EXECUTION_TIMEOUT:-172800}"
+# Oldest session-manager-plugin AWS accepts from 28 May 2027: older ones don't
+# SigV4-sign ssmmessages:OpenDataChannel, so the session never opens.
+readonly MIN_PLUGIN_VERSION="1.2.764.0"
+readonly PLUGIN_DOCS_URL="https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
 
 readonly AWS_CRED_FILE="$HOME/.aws/credentials"
 readonly AWS_CONFIG_FILE="$HOME/.aws/config"
@@ -622,8 +626,91 @@ wait_for_ssm_command() {
   done
 }
 
+# Installed session-manager-plugin version, or nothing when it isn't on PATH.
+_plugin_version() {
+  local v
+  v=$(session-manager-plugin --version 2>/dev/null) || return 0
+  _normalize_version "$v"
+}
+
+# True when version $1 is set and older than MIN_PLUGIN_VERSION.
+_plugin_too_old() {
+  [[ -n "$1" && "$(_version_cmp "$1" "$MIN_PLUGIN_VERSION")" == "-1" ]]
+}
+
+# Install AWS's latest session-manager-plugin over whatever is there, the way
+# install.sh does: the .pkg on macOS, the AUR package on Arch, the .deb on other
+# Linux. Repeated here rather than shared, because this file must stay
+# self-contained. Returns 1, after saying why, unless the plugin ends up at
+# MIN_PLUGIN_VERSION or later.
+upgrade_plugin() {
+  local base="https://s3.amazonaws.com/session-manager-downloads/plugin/latest"
+  local tmp v pkg rc=0
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/ssm-plugin.XXXXXX")
+
+  case "$(uname -s)" in
+    Darwin)
+      pkg="mac"
+      [[ "$(uname -m)" == "arm64" ]] && pkg="mac_arm64"
+      curl -fsSL "$base/$pkg/session-manager-plugin.pkg" -o "$tmp/plugin.pkg" \
+        && sudo installer -pkg "$tmp/plugin.pkg" -target / >/dev/null \
+        && sudo ln -sf /usr/local/sessionmanagerplugin/bin/session-manager-plugin \
+             /usr/local/bin/session-manager-plugin \
+        || rc=1
+      ;;
+    Linux)
+      if grep -qi 'arch' /etc/os-release 2>/dev/null; then
+        # makepkg builds as you and calls sudo pacman itself.
+        git clone -q --depth=1 https://aur.archlinux.org/aws-session-manager-plugin.git "$tmp/aur" \
+          && (cd "$tmp/aur" && makepkg -si --noconfirm) \
+          || rc=1
+      else
+        curl -fsSL "$base/ubuntu_64bit/session-manager-plugin.deb" -o "$tmp/plugin.deb" \
+          && sudo dpkg -i "$tmp/plugin.deb" >/dev/null \
+          || rc=1
+      fi
+      ;;
+    *) rc=1 ;;
+  esac
+  rm -rf "$tmp"
+  hash -r
+
+  v=$(_plugin_version)
+  if (( rc != 0 )); then
+    warn "Could not update session-manager-plugin (still ${v:-not installed}). Install it by hand: $PLUGIN_DOCS_URL"
+    return 1
+  fi
+  if [[ -z "$v" ]] || _plugin_too_old "$v"; then
+    # The Arch AUR package can lag AWS's release.
+    warn "session-manager-plugin is ${v:-not on PATH} after the update, still below $MIN_PLUGIN_VERSION. Install it by hand: $PLUGIN_DOCS_URL"
+    return 1
+  fi
+  say "[✅] session-manager-plugin $v installed."
+}
+
+# When the plugin is older than MIN_PLUGIN_VERSION, say so and, on a terminal,
+# offer to update it there and then. Never stops what runs next: until 28 May
+# 2027 an older plugin still connects. A missing plugin is left to the AWS CLI,
+# whose own error already names it.
+check_plugin_version() {
+  local v reply=""
+  v=$(_plugin_version)
+  _plugin_too_old "$v" || return 0
+
+  warn "session-manager-plugin $v is too old: from 28 May 2027 AWS refuses sessions from versions below $MIN_PLUGIN_VERSION."
+  if [[ -t 0 && -t 1 ]]; then
+    read -r -p "[❓] Update it now? It needs sudo. [Y/n] " reply || reply="n"
+    if [[ ! "$reply" =~ ^[Nn] ]]; then
+      upgrade_plugin || true
+      return 0
+    fi
+  fi
+  say "[💡] Update it any time with: ssm-connect --update-plugin"
+}
+
 start_session() {
   local name="$1" instance_id="$2"
+  check_plugin_version
   say "[🔌] Connecting to '$name' ($instance_id)..."
   aws ssm start-session --target "$instance_id" "${AWS_ARGS[@]}"
 }
@@ -655,6 +742,8 @@ Usage:
                                      '$AWS_PROFILE' (fix a wrong role/region)
   ssm-connect --check-update         Check for updates
   ssm-connect --update               Update to the latest version
+  ssm-connect --update-plugin        Install AWS's latest session-manager-plugin
+                                     (AWS needs $MIN_PLUGIN_VERSION or later from 28 May 2027)
   ssm-connect --install-bash-completion
                                      Install bash completion for ssm-connect
   ssm-connect --install-zsh-completion
@@ -823,6 +912,7 @@ cmd_update() {
   if [[ "$(_version_cmp "$remote_version" "$local_version")" != "1" ]]; then
     say "[✅] ssm-connect is already up to date (version $local_version)."
     : > "$UPDATE_INFO_FILE"
+    check_plugin_version
     return 0
   fi
 
@@ -830,10 +920,21 @@ cmd_update() {
   do_update "$remote_version" || exit 1
   : > "$UPDATE_INFO_FILE"
   print_changelog "$remote_version"
+  # Runs this (the old) version's check, already in memory. Users updating from
+  # before 2.8.0 have none; their first connect makes the offer instead.
+  check_plugin_version
   # do_update just replaced this script file on disk. Exit from memory now so
   # bash never returns to the top level and re-reads the (now longer) file,
   # which would execute misaligned trailing bytes.
   exit 0
+}
+
+cmd_update_plugin() {
+  require_tools curl
+  local v
+  v=$(_plugin_version)
+  say "[⬇️] Updating session-manager-plugin ${v:-(not installed)} to AWS's latest release (needs sudo)..."
+  upgrade_plugin || exit 1
 }
 
 cmd_uninstall() {
@@ -1164,6 +1265,7 @@ main() {
     --install-bash-completion) cmd_install_completion ;;
     --install-zsh-completion)  install_zsh_completion ;;
     --update)                  cmd_update ;;
+    --update-plugin)           cmd_update_plugin ;;
     --uninstall)               cmd_uninstall ;;
     --scp)                     shift; cmd_scp "$@" ;;
     --*|-*)                    warn "Unknown option: ${1:-}"; cmd_help; exit 1 ;;

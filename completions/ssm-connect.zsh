@@ -26,6 +26,7 @@ options=(
   '--configure-sso:Set up or re-run AWS SSO for the ssm profile'
   '--check-update:Check for updates'
   '--update:Update to the latest version'
+  '--update-plugin:Install the latest session-manager-plugin'
   '--install-bash-completion:Install bash completion'
   '--install-zsh-completion:Install zsh completion'
   '--whats-new:Show release notes'
