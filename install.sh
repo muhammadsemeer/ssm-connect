@@ -42,17 +42,41 @@ home_of() {
     dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | awk '{print $2}'
   fi
 }
+shell_of() {
+  if command -v getent &>/dev/null; then
+    getent passwd "$1" | cut -d: -f7
+  elif command -v dscl &>/dev/null; then
+    dscl . -read "/Users/$1" UserShell 2>/dev/null | awk '{print $2}'
+  fi
+}
 HOME_DIR=$(home_of "$DEFAULT_USER")
 HOME_DIR=${HOME_DIR:-$HOME}
+USER_SHELL=$(shell_of "$DEFAULT_USER")
+USER_SHELL=${USER_SHELL:-${SHELL:-}}
+
+# Run a command as the installing user (this script runs as root on Linux).
+as_user() {
+  if [[ "$EUID" -eq 0 && "$DEFAULT_USER" != root ]]; then
+    sudo -u "$DEFAULT_USER" -H "$@"
+  else
+    "$@"
+  fi
+}
 ALIAS_DIR="$HOME_DIR/.ssm-connect"
 ALIAS_FILE="$ALIAS_DIR/aliases"
 VERSION_FILE="$ALIAS_DIR/version"
 
 # === Choose binary install path ===
-if $IS_MAC && [[ "$ARCH" == "arm64" ]]; then
-  SCRIPT_PATH="/opt/homebrew/bin/ssm-connect"
-else
-  SCRIPT_PATH="/usr/local/bin/ssm-connect"
+# A reinstall replaces the copy that runs (the first on PATH), wherever an
+# earlier install or --update put it. A first install uses /opt/homebrew/bin
+# on Apple Silicon and /usr/local/bin elsewhere.
+SCRIPT_PATH=$(command -v ssm-connect 2>/dev/null || true)
+if [[ -z "$SCRIPT_PATH" ]]; then
+  if $IS_MAC && [[ "$ARCH" == "arm64" ]]; then
+    SCRIPT_PATH="/opt/homebrew/bin/ssm-connect"
+  else
+    SCRIPT_PATH="/usr/local/bin/ssm-connect"
+  fi
 fi
 
 # Downloads go in a directory only this run can write to. On Linux this runs as
@@ -229,12 +253,15 @@ curl -fsSL "$RELEASE_RAW/ssm-connect.sh" -o "$TMP_DIR/ssm-connect"
 sudo mkdir -p "$(dirname "$SCRIPT_PATH")"
 sudo install -m 0755 "$TMP_DIR/ssm-connect" "$SCRIPT_PATH"
 
-# Before 2.9.0, --update on Apple Silicon wrote a second copy to /usr/local/bin
-# that never ran, because /opt/homebrew/bin comes first on PATH.
-if $IS_MAC && [[ "$ARCH" == "arm64" && -f /usr/local/bin/ssm-connect ]]; then
-  sudo rm -f /usr/local/bin/ssm-connect
-  say "[🧹] Removed the stale copy at /usr/local/bin/ssm-connect."
-fi
+# Apple Silicon Macs can have two copies: this installer used /opt/homebrew/bin,
+# while --update before 2.9.0 always wrote /usr/local/bin. Only the first on
+# PATH runs, so keep that one, just updated, and remove the other.
+for p in /usr/local/bin/ssm-connect /opt/homebrew/bin/ssm-connect; do
+  if [[ "$p" != "$SCRIPT_PATH" && -f "$p" ]]; then
+    sudo rm -f "$p"
+    say "[🧹] Removed the unused copy at $p (the one that runs is $SCRIPT_PATH)."
+  fi
+done
 
 # === Install bash completion ===
 say "[⌨️ ] Installing bash completion..."
@@ -257,10 +284,6 @@ if [[ -n "$COMPLETION_DIR" ]]; then
   if curl -fsSL "$RELEASE_RAW/completions/ssm-connect.bash" -o "$COMPLETION_DIR/ssm-connect" 2>/dev/null; then
     say "[✅] Bash completion installed to $COMPLETION_DIR/ssm-connect"
     say "[ℹ️] Restart your shell or run: source $COMPLETION_DIR/ssm-connect"
-    if $IS_MAC; then
-      say "[ℹ️] macOS: completion runs in bash (not the default zsh). Add to ~/.bash_profile:"
-      say '       [[ -r "$(brew --prefix)/etc/profile.d/bash_completion.sh" ]] && . "$(brew --prefix)/etc/profile.d/bash_completion.sh"'
-    fi
   else
     say "[ℹ️] Skipped bash completion (download failed)."
   fi
@@ -285,13 +308,6 @@ if [[ -n "$ZSH_COMPLETION_DIR" ]]; then
   mkdir -p "$ZSH_COMPLETION_DIR"
   if curl -fsSL "$RELEASE_RAW/completions/ssm-connect.zsh" -o "$ZSH_COMPLETION_DIR/_ssm-connect" 2>/dev/null; then
     say "[✅] Zsh completion installed to $ZSH_COMPLETION_DIR/_ssm-connect"
-    if $IS_MAC; then
-      say "[ℹ️] zsh: ensure ~/.zshrc has Homebrew's site-functions on fpath before compinit:"
-      say '       FPATH="$(brew --prefix)/share/zsh/site-functions:$FPATH"'
-      say "       autoload -Uz compinit && compinit"
-    else
-      say "[ℹ️] zsh: run 'compinit' or open a new shell to load completion."
-    fi
   else
     say "[ℹ️] Skipped zsh completion (download failed)."
   fi
@@ -312,6 +328,110 @@ chmod 644 "$VERSION_FILE"
 if $IS_LINUX && id "$DEFAULT_USER" &>/dev/null; then
   say "[🔧] Adjusting ownership..."
   chown -R "$DEFAULT_USER": "$ALIAS_DIR"
+fi
+
+# === Shell startup file ===
+# A completion file only loads if the shell's startup file turns completion
+# on. When a new terminal of the user's shell wouldn't load ours, offer to add
+# a marked block that does; `ssm-connect --uninstall` removes it. ssm-connect's
+# --install-*-completion does the same (setup_zsh_startup, setup_bash_startup).
+RC_BLOCK_BEGIN="# >>> ssm-connect completion >>>"
+RC_BLOCK_END="# <<< ssm-connect completion <<<"
+
+# Run an interactive shell command as the user, with no input, and print what
+# follows "__ssmc " on its output, or nothing if it never got that far. It runs
+# the user's startup files, which may start tmux or wait on the network, so
+# give up after 10 seconds. Callers pass +m so the shell leaves the terminal
+# alone and is safe to stop.
+probe_shell() {
+  local out="$TMP_DIR/probe" pid i run=()
+  # Not via as_user: a function would run in a subshell, and stopping that
+  # wouldn't stop the shell. sudo passes the HUP below on to it.
+  if [[ "$EUID" -eq 0 && "$DEFAULT_USER" != root ]]; then
+    run=(sudo -u "$DEFAULT_USER" -H)
+  fi
+  ${run[@]+"${run[@]}"} "$@" </dev/null >"$out" 2>/dev/null &
+  pid=$!
+  for ((i = 0; i < 100; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -HUP "$pid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+  sed -n 's/^__ssmc //p' "$out" | tail -n 1
+}
+
+# This script is usually piped into bash (curl … | bash), so ask on the
+# terminal itself. With no terminal, the answer is no.
+ask_yes() {
+  local reply
+  ( : </dev/tty ) 2>/dev/null || return 1
+  read -r -p "$1 [Y/n] " reply </dev/tty || return 1
+  [[ ! "$reply" =~ ^[Nn] ]]
+}
+
+# offer_rc_block file line... — show the lines that turn completion on and, if
+# the user agrees, append them to the startup file as a marked block.
+offer_rc_block() {
+  local rc="$1" shown="$1"
+  shift
+  [[ "$rc" == "$HOME_DIR"/* ]] && shown="~/${rc#"$HOME_DIR"/}"
+  if grep -qsF "$RC_BLOCK_BEGIN" "$rc"; then
+    say "[ℹ️] $shown already has ssm-connect's completion lines; not adding them again."
+    return 0
+  fi
+  say "[ℹ️] New terminals won't load completion until $shown has:"
+  printf '       %s\n' "$@"
+  if ask_yes "[❓] Add these lines to $shown now?"; then
+    { printf '\n%s\n' "$RC_BLOCK_BEGIN"; printf '%s\n' "$@" "$RC_BLOCK_END"; } \
+      | as_user tee -a "$rc" >/dev/null
+    say "[✅] Added them to $shown ('ssm-connect --uninstall' removes them). Open a new terminal to use completion."
+  else
+    say "     Add them yourself, then open a new terminal."
+  fi
+}
+
+if [[ "$USER_SHELL" == */zsh && -n "$ZSH_COMPLETION_DIR" && -f "$ZSH_COMPLETION_DIR/_ssm-connect" ]] \
+  && command -v "$USER_SHELL" &>/dev/null; then
+  # zsh needs the directory on $fpath and compinit run. oh-my-zsh and similar
+  # frameworks run compinit themselves, so ask zsh instead of reading ~/.zshrc.
+  read -r comps idx <<< "$(probe_shell env SSMC_DIR="$ZSH_COMPLETION_DIR" "$USER_SHELL" +m -ic \
+    'print -r -- "__ssmc ${+_comps} ${fpath[(Ie)$SSMC_DIR]}"')" || true
+  if [[ -z "${comps:-}" || -z "${idx:-}" ]]; then
+    say "[ℹ️] zsh: unless ~/.zshrc already runs compinit (oh-my-zsh and similar do), add to it:"
+    say "       FPATH=\"$ZSH_COMPLETION_DIR:\$FPATH\""
+    say "       autoload -Uz compinit && compinit"
+  elif [[ "$comps" != 1 || "$idx" == 0 ]]; then
+    ZSH_LINES=()
+    [[ "$idx" == 0 ]] && ZSH_LINES+=("FPATH=\"$ZSH_COMPLETION_DIR:\$FPATH\"")
+    ZSH_LINES+=("autoload -Uz compinit && compinit")
+    offer_rc_block "${ZDOTDIR:-$HOME_DIR}/.zshrc" "${ZSH_LINES[@]}"
+  fi
+elif [[ "$USER_SHELL" == */bash ]] && $IS_MAC && command -v brew &>/dev/null; then
+  # On macOS, bash loads completion only through bash-completion@2, which the
+  # login startup file has to source.
+  BASH_LOADER="$(brew --prefix)/etc/profile.d/bash_completion.sh"
+  read -r count major <<< "$(probe_shell "$USER_SHELL" +m -lic \
+    'printf "__ssmc %s %s\n" "${#BASH_COMPLETION_VERSINFO[@]}" "${BASH_VERSINFO[0]}"')" || true
+  if [[ -z "${count:-}" || -z "${major:-}" ]]; then
+    say "[ℹ️] bash on macOS: make sure ~/.bash_profile has:"
+    say "       [ -r \"$BASH_LOADER\" ] && . \"$BASH_LOADER\""
+  elif (( count == 0 && major < 4 )); then
+    say "[ℹ️] $USER_SHELL is bash $major, and bash-completion needs bash 4.2 or later."
+    say "     For completion in bash, install a newer one ('brew install bash') and make it your shell."
+  elif (( count == 0 )); then
+    # A login shell reads only the first of these that exists, so add to that
+    # one: a new ~/.bash_profile would stop an existing ~/.profile being read.
+    BASH_RC="$HOME_DIR/.bash_profile"
+    for f in "$HOME_DIR/.bash_profile" "$HOME_DIR/.bash_login" "$HOME_DIR/.profile"; do
+      if [[ -f "$f" ]]; then BASH_RC="$f"; break; fi
+    done
+    offer_rc_block "$BASH_RC" "[ -r \"$BASH_LOADER\" ] && . \"$BASH_LOADER\""
+  fi
 fi
 
 say ""

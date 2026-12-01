@@ -224,32 +224,37 @@ ssm-connect --install-bash-completion
 ssm-connect --install-zsh-completion
 ```
 
+A completion file only loads if your shell's startup file turns completion on. After installing, `install.sh`, these commands and `--update` start your shell the way a new terminal would and check that ssm-connect's completion loads. If it doesn't, they show the lines your startup file needs and ask before adding them:
+
+```text
+[ℹ️] New terminals won't load completion until ~/.zshrc has:
+       FPATH="/opt/homebrew/share/zsh/site-functions:$FPATH"
+       autoload -Uz compinit && compinit
+[❓] Add these lines to ~/.zshrc now? [Y/n]
+```
+
+The lines go between `# >>> ssm-connect completion >>>` and `# <<< ssm-connect completion <<<` markers, and `--uninstall` removes them. If your setup already loads completion (oh-my-zsh and similar run `compinit` for you), nothing is changed. Without a terminal to ask on, they only print the lines.
+
 ### bash
 
 **Linux** — works out of the box.
 
-**macOS** — completion runs in **bash** and requires the `bash-completion@2` package. Both `install.sh` and `ssm-connect --install-bash-completion`/`--update` install that package automatically via Homebrew. The one manual step is making sure your `~/.bash_profile` sources it:
+**macOS** — completion needs the `bash-completion@2` package, which `install.sh`, `--install-bash-completion` and `--update` install with Homebrew, and bash 4.2 or later (macOS's own `/bin/bash` is 3.2; `brew install bash` for a newer one). The line that loads it goes in `~/.bash_profile`, or in `~/.bash_login` or `~/.profile` if you use one of those instead:
 
 ```bash
-echo '[[ -r "$(brew --prefix)/etc/profile.d/bash_completion.sh" ]] && . "$(brew --prefix)/etc/profile.d/bash_completion.sh"' >> ~/.bash_profile
+[ -r "$(brew --prefix)/etc/profile.d/bash_completion.sh" ] && . "$(brew --prefix)/etc/profile.d/bash_completion.sh"
 ```
-
-Then open a new bash session.
 
 ### zsh
 
-The completion (`_ssm-connect`) installs to `$(brew --prefix)/share/zsh/site-functions` on macOS, or `/usr/share/zsh/site-functions` on Linux. It loads once that directory is on your `$fpath` and `compinit` has run. With Homebrew, ensure your `~/.zshrc` has the following **before** `compinit`:
+The completion (`_ssm-connect`) installs to `$(brew --prefix)/share/zsh/site-functions` on macOS, or `/usr/local/share/zsh/site-functions` or `/usr/share/zsh/site-functions` on Linux. It loads once that directory is on your `$fpath` and `compinit` has run, so `~/.zshrc` needs, with the `FPATH` line **before** `compinit`:
 
 ```bash
-FPATH="$(brew --prefix)/share/zsh/site-functions:$FPATH"
+FPATH="$(brew --prefix)/share/zsh/site-functions:$FPATH"   # macOS
 autoload -Uz compinit && compinit
 ```
 
-Then refresh the completion cache and reload:
-
-```bash
-rm -f ~/.zcompdump*; compinit   # or just open a new terminal
-```
+If it still doesn't complete in a new terminal, clear the completion cache: `rm -f ~/.zcompdump*`, then open a new terminal.
 
 ---
 
@@ -259,7 +264,7 @@ rm -f ~/.zcompdump*; compinit   # or just open a new terminal
 ssm-connect --uninstall
 ```
 
-Removes the CLI, `~/.ssm-connect/`, and the SSO profile block from `~/.aws/config` and `~/.aws/credentials`.
+Removes the CLI, the completion files, `~/.ssm-connect/`, the SSO profile block from `~/.aws/config` and `~/.aws/credentials`, and any completion lines ssm-connect added to your shell's startup file.
 
 ---
 

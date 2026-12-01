@@ -66,6 +66,11 @@ readonly RELEASE_SIGNERS='ssm-connect-release namespaces="ssm-connect" ssh-ed255
 readonly UPDATE_INFO_FILE="$CACHE_DIR/update-info"
 readonly LAST_CHECK_FILE="$CACHE_DIR/last-check"
 
+# Mark the lines ssm-connect adds, with the user's OK, to a shell startup file
+# to turn completion on, so --uninstall can find and remove them.
+readonly RC_BLOCK_BEGIN="# >>> ssm-connect completion >>>"
+readonly RC_BLOCK_END="# <<< ssm-connect completion <<<"
+
 # Colours, populated by setup_colors() once we know whether stdout is a TTY.
 C_GRP=""; C_DIM=""; C_HDR=""; C_RESET=""
 
@@ -299,7 +304,7 @@ install_completion() {
     && $sudo_cmd install -m 0644 "$tmp" "$completion_dir/ssm-connect"; then
     say "[✅] Bash completion installed to $completion_dir/ssm-connect"
     say "[ℹ️] Restart your shell or run: source $completion_dir/ssm-connect"
-    completion_macos_hint
+    setup_bash_startup
   else
     say "[ℹ️] Skipped bash completion (download or signature check failed)."
   fi
@@ -349,16 +354,152 @@ install_zsh_completion() {
     && $sudo_cmd install -m 0644 "$tmp" "$dir/_ssm-connect"; then
     rm -f "$tmp"
     say "[✅] Zsh completion installed to $dir/_ssm-connect"
-    say "[ℹ️] zsh loads it once $dir is on \$fpath and compinit has run. Refresh with:"
-    say "       rm -f ~/.zcompdump*; autoload -Uz compinit && compinit"
-    if [[ "$(uname -s)" == "Darwin" ]] && command -v brew &>/dev/null; then
-      say "     If completions still aren't found, add this to ~/.zshrc before compinit:"
-      say '       FPATH="$(brew --prefix)/share/zsh/site-functions:$FPATH"'
-    fi
+    setup_zsh_startup "$dir"
   else
     rm -f "$tmp"
     say "[ℹ️] Skipped zsh completion (download or signature check failed)."
   fi
+}
+
+# ---- Shell startup files ----------------------------------------------------
+# A completion file only loads if the shell's startup file turns completion on.
+# When a new terminal wouldn't load ours, offer to add a marked block that
+# does. --uninstall removes the block.
+
+# _probe_shell cmd... — run an interactive shell command with no input and
+# print what follows "__ssmc " on its output, or nothing if it never got that
+# far. It runs the user's startup files, which may start tmux or wait on the
+# network, so give up after 10 seconds. Callers pass +m so the shell leaves
+# the terminal alone and is safe to stop.
+_probe_shell() {
+  local out pid i
+  out=$(mktemp "${TMPDIR:-/tmp}/ssm-connect-probe.XXXXXX")
+  "$@" </dev/null >"$out" 2>/dev/null &
+  pid=$!
+  for ((i = 0; i < 100; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -HUP "$pid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+  sed -n 's/^__ssmc //p' "$out" | tail -n 1
+  rm -f "$out"
+}
+
+# A path as ~/…, for messages.
+_tilde() {
+  if [[ "$1" == "$HOME"/* ]]; then printf '~/%s\n' "${1#"$HOME"/}"; else printf '%s\n' "$1"; fi
+}
+
+# _offer_rc_block file line... — show the lines that turn completion on and,
+# if the user agrees, append them to the startup file as a marked block.
+_offer_rc_block() {
+  local rc="$1" shown reply
+  shift
+  shown=$(_tilde "$rc")
+  if grep -qsF "$RC_BLOCK_BEGIN" "$rc"; then
+    say "[ℹ️] $shown already has ssm-connect's completion lines; not adding them again."
+    return 0
+  fi
+  say "[ℹ️] New terminals won't load completion until $shown has:"
+  printf '       %s\n' "$@"
+  if [[ -t 0 && -t 1 ]]; then
+    read -r -p "[❓] Add these lines to $shown now? [Y/n] " reply || reply="n"
+    if [[ ! "$reply" =~ ^[Nn] ]]; then
+      { printf '\n%s\n' "$RC_BLOCK_BEGIN"; printf '%s\n' "$@" "$RC_BLOCK_END"; } >> "$rc"
+      say "[✅] Added them to $shown (--uninstall removes them). Open a new terminal to use completion."
+      return 0
+    fi
+  fi
+  say "     Add them yourself, then open a new terminal."
+}
+
+# _remove_rc_block file — take ssm-connect's block, and the blank line added
+# before it, back out. Rewrites the file with cat > rather than sed -i, so a
+# symlinked dotfile stays a symlink.
+_remove_rc_block() {
+  local rc="$1" tmp
+  grep -qsF "$RC_BLOCK_BEGIN" "$rc" || return 0
+  tmp=$(mktemp "${TMPDIR:-/tmp}/ssm-connect-rc.XXXXXX")
+  if awk -v b="$RC_BLOCK_BEGIN" -v e="$RC_BLOCK_END" '
+      skip     { if ($0 == e) skip = 0; next }
+      $0 == b  { skip = 1; if (blank > 0) blank--; next }
+      /^$/     { blank++; next }
+               { while (blank > 0) { print ""; blank-- } print }
+      END      { while (blank > 0) { print ""; blank-- } }
+    ' "$rc" > "$tmp"; then
+    cat "$tmp" > "$rc"
+    say "[✅] Removed ssm-connect's completion lines from $(_tilde "$rc")"
+  fi
+  rm -f "$tmp"
+}
+
+# New zsh terminals load completion from $1 only if it's on $fpath and
+# compinit runs. oh-my-zsh and similar frameworks run compinit themselves, so
+# ask an interactive zsh instead of reading ~/.zshrc.
+setup_zsh_startup() {
+  local dir="$1" zsh_bin="zsh" state comps="" idx="" lines=()
+  [[ "${SHELL:-}" == */zsh ]] && zsh_bin="$SHELL"
+  command -v "$zsh_bin" &>/dev/null || return 0
+
+  state=$(_probe_shell env SSMC_DIR="$dir" "$zsh_bin" +m -ic \
+    'print -r -- "__ssmc ${+_comps} ${fpath[(Ie)$SSMC_DIR]}"')
+  read -r comps idx <<< "$state" || true
+  if [[ -z "$comps" || -z "$idx" ]]; then
+    say "[ℹ️] zsh loads it once $dir is on \$fpath and compinit has run."
+    say "     Unless ~/.zshrc already runs compinit (oh-my-zsh and similar do), add to it:"
+    say "       FPATH=\"$dir:\$FPATH\""
+    say "       autoload -Uz compinit && compinit"
+    return 0
+  fi
+  if [[ "$comps" == 1 && "$idx" != 0 ]]; then
+    say "[ℹ️] Open a new terminal to use it."
+    return 0
+  fi
+  if [[ "$idx" == 0 ]]; then
+    lines+=("FPATH=\"$dir:\$FPATH\"")
+  fi
+  lines+=("autoload -Uz compinit && compinit")
+  _offer_rc_block "${ZDOTDIR:-$HOME}/.zshrc" "${lines[@]}"
+}
+
+# On macOS, bash loads completion only through Homebrew's bash-completion@2,
+# which the login startup file has to source. Linux distributions load
+# bash-completion themselves.
+setup_bash_startup() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  command -v brew &>/dev/null || return 0
+  local bash_bin="bash" loader state count="" major="" rc f
+  [[ "${SHELL:-}" == */bash ]] && bash_bin="$SHELL"
+  loader="$(brew --prefix)/etc/profile.d/bash_completion.sh"
+
+  state=$(_probe_shell "$bash_bin" +m -lic \
+    'printf "__ssmc %s %s\n" "${#BASH_COMPLETION_VERSINFO[@]}" "${BASH_VERSINFO[0]}"')
+  read -r count major <<< "$state" || true
+  if [[ -z "$count" || -z "$major" ]]; then
+    completion_macos_hint
+    return 0
+  fi
+  if (( count > 0 )); then
+    say "[ℹ️] Open a new terminal to use it."
+    return 0
+  fi
+  if (( major < 4 )); then
+    say "[ℹ️] $bash_bin is bash $major, and bash-completion needs bash 4.2 or later."
+    say "     For completion in bash, install a newer one ('brew install bash') and make it your shell."
+    return 0
+  fi
+  # A login shell reads only the first of these that exists, so add to that
+  # one: a new ~/.bash_profile would stop an existing ~/.profile being read.
+  rc="$HOME/.bash_profile"
+  for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+    if [[ -f "$f" ]]; then rc="$f"; break; fi
+  done
+  _offer_rc_block "$rc" "[ -r \"$loader\" ] && . \"$loader\""
 }
 
 # Install whichever completion matches the user's login shell (used by --update).
@@ -1042,6 +1183,12 @@ cmd_uninstall() {
     $zsudo rm -f "$zsh_dir/_ssm-connect"
     say "[✅] Removed zsh completion: $zsh_dir/_ssm-connect"
   fi
+
+  # Remove the completion lines we added to shell startup files
+  local rc
+  for rc in "${ZDOTDIR:-$HOME}/.zshrc" "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+    _remove_rc_block "$rc"
+  done
 
   # Remove config and cache
   if [[ -d "$CONFIG_DIR" ]]; then

@@ -158,7 +158,10 @@
 
 ## [2.9.0] - 2026-12-01
 ### Note
-- **Apple Silicon Macs:** `--update` never actually updated you. It wrote the new version to `/usr/local/bin`, while the copy that runs is in `/opt/homebrew/bin`. Re-run the installer once to get onto this version: `curl -fsSL https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master/install.sh | bash`
+- **Apple Silicon Macs:** `--update` may not have been updating you. The installer put ssm-connect in `/opt/homebrew/bin`, but `--update` always wrote to `/usr/local/bin`, so wherever `/opt/homebrew/bin` comes first on your `PATH` the old copy kept running. Check with `which -a ssm-connect`: if `/opt/homebrew/bin/ssm-connect` is listed first, re-run the installer once: `curl -fsSL https://raw.githubusercontent.com/muhammadsemeer/ssm-connect/master/install.sh | bash`
+
+### Added
+- Completion setup now finishes the job. `install.sh`, `--install-zsh-completion`, `--install-bash-completion` and `--update` check whether a new terminal would load completion. If it wouldn't, they show the lines your shell's startup file needs and offer to add them: `~/.zshrc` for zsh, `~/.bash_profile` (or the login file you already have) for bash on macOS. The lines go in a marked block that `--uninstall` removes, and setups that already load completion, like oh-my-zsh, are left alone. Before, the macOS hint asked only for the `FPATH` line, so if nothing else ran `compinit`, completion didn't work in new terminals
 
 ### Security
 - `--update` and the completion installers now download from the release's git tag instead of `master`, and refuse any file whose SSH signature doesn't verify against the release key built into ssm-connect. A change pushed to the repository, or a hijacked GitHub account, can't reach you unless it was released and signed. Verifying uses `ssh-keygen`, which comes with OpenSSH
@@ -168,7 +171,7 @@
 - The update banner and last-check files moved from the shared `/tmp` to `~/.cache/ssm-connect/`, so another account on the same machine can't plant the banner text or block it
 
 ### Fixed
-- `--update` and `--uninstall` now act on the copy of ssm-connect that actually runs, so Apple Silicon Macs (installed to `/opt/homebrew/bin`) update correctly. `--uninstall` removes every installed copy, and `install.sh` removes the stale `/usr/local/bin` copy older updates left behind
+- `--update` and `--uninstall` now act on the copy of ssm-connect that actually runs, so Apple Silicon Macs (installed to `/opt/homebrew/bin`) update correctly. `--uninstall` removes every installed copy, and `install.sh` updates the copy that runs and removes the other one
 - `--uninstall` no longer damages `~/.aws/config`. It deleted the header of the section after its profile, usually `[sso-session …]`, which broke every other profile using that session
 - `--scp` uploading to an existing directory without a trailing `/` now says so, instead of leaving an oddly named file inside it. `~/` in a remote path means `/home/ubuntu/`, and a remote path may no longer start with `-`
 - `--update-plugin` and `install.sh` detect Arch from `/etc/os-release`'s `ID`/`ID_LIKE` instead of any mention of "arch" in that file. They install the `.rpm` on RPM-based distributions and the ARM builds on ARM Linux, instead of assuming a Debian x86 machine
