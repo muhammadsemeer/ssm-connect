@@ -362,3 +362,9 @@ ssm-connect --help
 ```
 
 > ⚠️ Ensure you have the required IAM permissions for Systems Manager / Session Manager. See the [AWS docs](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-getting-started.html) for details. Avoid granting an admin-level permission set to the role ssm-connect signs in with; [AWS setup](#aws-setup) lists what it needs.
+
+---
+
+## License
+
+[MIT](LICENSE)
